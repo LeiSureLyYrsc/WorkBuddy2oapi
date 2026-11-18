@@ -1,5 +1,5 @@
 // Accounts.tsx 账号管理：列表 / 筛选 / 单账号操作 / 批量任务 / 详情 / 导入导出。
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, ApiError } from '../api'
 import type { Account, AccountProfile, SessionInfo } from '../types'
@@ -37,6 +37,9 @@ export default function Accounts({ session }: { session: SessionInfo }) {
   const [busyUid, setBusyUid] = useState<string | null>(null)
 
   const [detailUid, setDetailUid] = useState<string | null>(null)
+  const [aliasTarget, setAliasTarget] = useState<Account | null>(null)
+  const [aliasFromDetail, setAliasFromDetail] = useState<string | null>(null)
+  const [exportTarget, setExportTarget] = useState<Account | null>(null)
   const [taskId, setTaskId] = useState<string | null>(null)
   const [showImport, setShowImport] = useState(false)
   const [syncing, setSyncing] = useState(false)
@@ -207,6 +210,11 @@ export default function Accounts({ session }: { session: SessionInfo }) {
 
   const writeDisabled = session.read_only
 
+  /** applyAlias 本地更新列表上的别名，让保存后无需等轮询就能看到新名字。 */
+  const applyAlias = (uid: string, next: string) => {
+    setAccounts((prev) => prev.map((a) => (a.uid === uid ? { ...a, alias: next } : a)))
+  }
+
   return (
     <>
       <div className="page-head">
@@ -233,7 +241,11 @@ export default function Accounts({ session }: { session: SessionInfo }) {
         </div>
       </div>
 
-      {writeDisabled && <Alert kind="warn">服务端已开启只读模式，签到 / 刷新 / 删除等写操作已禁用。</Alert>}
+      {writeDisabled && (
+        <Alert kind="warn">
+          服务端已开启只读模式，签到 / 刷新 / 别名 / 删除等写操作已禁用；搜索、查看详情和导出凭证仍然可用。
+        </Alert>
+      )}
       {notice && (
         <Alert kind={notice.kind} onClose={() => setNotice(null)}>
           {notice.text}
@@ -300,11 +312,17 @@ export default function Accounts({ session }: { session: SessionInfo }) {
             <input
               type="text"
               placeholder="搜索别名 / uid / 昵称…"
+              aria-label="搜索账号"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               style={{ width: 190 }}
             />
-            <select value={filter} onChange={(e) => setFilter(e.target.value as Filter)} style={{ width: 150 }}>
+            <select
+              value={filter}
+              aria-label="按状态筛选"
+              onChange={(e) => setFilter(e.target.value as Filter)}
+              style={{ width: 150 }}
+            >
               <option value="all">全部</option>
               <option value="healthy">仅正常</option>
               <option value="cooling">仅冷却中</option>
@@ -345,7 +363,7 @@ export default function Accounts({ session }: { session: SessionInfo }) {
                   <th className="num">成功 / 失败</th>
                   <th>Token 有效期</th>
                   <th>最近活动</th>
-                  <th style={{ minWidth: 210 }}>操作</th>
+                  <th style={{ minWidth: 300 }}>操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -363,15 +381,18 @@ export default function Accounts({ session }: { session: SessionInfo }) {
                         />
                       </td>
                       <td>
-                        <button
-                          className="btn btn-ghost btn-sm"
-                          style={{ padding: 0, color: 'var(--text)' }}
-                          onClick={() => setDetailUid(a.uid)}
-                          title="查看详情"
-                        >
-                          {displayName(a)}
-                        </button>
-                        <div className="mono text-faint" style={{ fontSize: 11 }}>
+                        <div className="acct-name">
+                          <button
+                            className="btn btn-ghost btn-sm acct-name-btn"
+                            onClick={() => setDetailUid(a.uid)}
+                            title="查看详情"
+                            aria-label={`查看 ${displayName(a)} 的详情`}
+                          >
+                            {displayName(a)}
+                          </button>
+                          {a.alias && <Badge cls="badge-accent">本地别名</Badge>}
+                        </div>
+                        <div className="mono text-faint acct-sub">
                           {a.alias && a.nickname ? `${a.nickname} · ` : ''}
                           {a.uid.slice(0, 8)}
                           {a.in_gateway && a.in_flight > 0 && (
@@ -446,6 +467,42 @@ export default function Accounts({ session }: { session: SessionInfo }) {
                             积分
                           </button>
                           <button
+                            className="btn btn-sm"
+                            disabled={writeDisabled || !a.has_file}
+                            onClick={() => setAliasTarget(a)}
+                            aria-label={
+                              a.has_file
+                                ? `修改 ${displayName(a)} 的别名`
+                                : `无法修改 ${displayName(a)} 的别名：没有本地凭证文件`
+                            }
+                            title={
+                              writeDisabled
+                                ? '只读模式，无法修改别名'
+                                : a.has_file
+                                  ? '设置本地别名，只保存在这台机器的凭证文件里'
+                                  : '该账号没有本地凭证文件，无法保存别名'
+                            }
+                          >
+                            别名
+                          </button>
+                          <button
+                            className="btn btn-sm"
+                            disabled={!a.has_file}
+                            onClick={() => setExportTarget(a)}
+                            aria-label={
+                              a.has_file
+                                ? `导出 ${displayName(a)} 的凭证`
+                                : `无法导出 ${displayName(a)} 的凭证：没有本地凭证文件`
+                            }
+                            title={
+                              a.has_file
+                                ? '导出该账号的完整凭证 JSON（含 token，可迁移到另一台机器）'
+                                : '该账号没有本地凭证文件，无可导出内容'
+                            }
+                          >
+                            导出
+                          </button>
+                          <button
                             className="btn btn-sm btn-danger"
                             disabled={busy || writeDisabled}
                             onClick={() => setDeleteTarget(a)}
@@ -476,8 +533,39 @@ export default function Accounts({ session }: { session: SessionInfo }) {
           uid={detailUid}
           writeDisabled={writeDisabled}
           onClose={() => setDetailUid(null)}
-          onChanged={() => void load(true)}
+          onEditAlias={(a) => {
+            setAliasFromDetail(a.uid)
+            setDetailUid(null)
+            setAliasTarget(a)
+          }}
+          onExport={(a) => {
+            setDetailUid(null)
+            setExportTarget(a)
+          }}
         />
+      )}
+
+      {aliasTarget && (
+        <AliasDialog
+          target={aliasTarget}
+          writeDisabled={writeDisabled}
+          onClose={() => {
+            setAliasTarget(null)
+            // 从详情弹窗进来的，关掉别名弹窗后回到详情，标题立刻是新别名。
+            if (aliasFromDetail) {
+              setDetailUid(aliasFromDetail)
+              setAliasFromDetail(null)
+            }
+          }}
+          onSaved={(uid, next, msg) => {
+            applyAlias(uid, next)
+            setNotice({ kind: 'ok', text: msg })
+          }}
+        />
+      )}
+
+      {exportTarget && (
+        <ExportDialog target={exportTarget} onClose={() => setExportTarget(null)} />
       )}
 
       {taskId && (
@@ -496,7 +584,6 @@ export default function Accounts({ session }: { session: SessionInfo }) {
             setNotice({ kind: 'ok', text: msg })
             void load(true)
           }}
-          onError={(msg) => setNotice({ kind: 'error', text: msg })}
         />
       )}
 
@@ -536,36 +623,40 @@ export default function Accounts({ session }: { session: SessionInfo }) {
   )
 }
 
-/** AccountDetail 账号详情弹窗：实时积分、猫档案、冷却/熔断细节。 */
+/** AccountDetail 账号详情弹窗：首载只读本地数据，实时积分需用户手动触发。 */
 function AccountDetail({
   uid,
   writeDisabled,
   onClose,
-  onChanged,
+  onEditAlias,
+  onExport,
 }: {
   uid: string
   writeDisabled: boolean
   onClose: () => void
-  onChanged: () => void
+  onEditAlias: (a: Account) => void
+  onExport: (a: Account) => void
 }) {
   const [profile, setProfile] = useState<AccountProfile | null>(null)
   const [loading, setLoading] = useState(true)
+  const [upstreamBusy, setUpstreamBusy] = useState(false)
+  /** upstreamState 记录「是否查过上游」以及这次查询的结果，用来区分成功 / 部分成功 / 失败。 */
+  const [upstreamState, setUpstreamState] = useState<'idle' | 'ok' | 'partial' | 'failed'>('idle')
+  const [upstreamProblem, setUpstreamProblem] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [alias, setAlias] = useState('')
-  const [aliasBusy, setAliasBusy] = useState(false)
-  const [aliasMsg, setAliasMsg] = useState<string | null>(null)
-  const [exportBusy, setExportBusy] = useState(false)
 
   useEffect(() => {
     let cancelled = false
     setLoading(true)
+    setProfile(null)
+    setError(null)
+    setUpstreamState('idle')
+    setUpstreamProblem(null)
+    // 只读本地合并视图：别名/导出这类本地操作不该等上游，也不该自动打上游。
     api
-      .account(uid)
+      .account(uid, true)
       .then((p) => {
-        if (!cancelled) {
-          setProfile(p)
-          setAlias(p.account.alias || '')
-        }
+        if (!cancelled) setProfile(p)
       })
       .catch((err) => {
         if (!cancelled) setError(err instanceof ApiError ? err.message : '加载详情失败')
@@ -578,51 +669,94 @@ function AccountDetail({
     }
   }, [uid])
 
-  const a = profile?.account
-
-  const saveAlias = async () => {
-    setAliasMsg(null)
-    setAliasBusy(true)
+  /** loadUpstream 用户点「查询实时数据」时才访问上游，避免打开弹窗就打上游。 */
+  const loadUpstream = async () => {
+    setUpstreamBusy(true)
+    setUpstreamProblem(null)
     try {
-      const res = await api.setAlias(uid, alias.trim())
-      if (!res.ok) {
-        setAliasMsg(res.message)
+      const full = await api.account(uid)
+      // 200 也可能是降级结果：token 刷新失败，或某个子接口单独失败。
+      // 注意 buddy === null 是合法的「未领养」，不能当成缺失。
+      if (full.upstream_error) {
+        // 刷新 token 失败时保留上一次已知的积分/猫档案，只更新账号本身，并明确报错。
+        setProfile((prev) => (prev ? { ...prev, account: full.account ?? prev.account } : full))
+        setUpstreamState('failed')
+        setUpstreamProblem(full.upstream_error)
         return
       }
-      setAliasMsg(res.message)
-      onChanged()
+
+      const missing: string[] = []
+      if (full.credits_error || !full.credits) missing.push('积分')
+      if (!full.travel_unsupported) {
+        // 国际版没有成长中心接口，属正常情况，不算失败。
+        if (full.buddy_error || full.buddy === undefined) missing.push('猫档案')
+        if (full.travel_error || full.travel === undefined) missing.push('旅行状态')
+      }
+
+      // 用本次返回整体替换上游字段，避免上一次的 *_error 残留成假失败。
+      setProfile({
+        account: full.account,
+        credits: full.credits,
+        credits_error: full.credits_error,
+        buddy: full.buddy,
+        buddy_error: full.buddy_error,
+        travel: full.travel,
+        travel_error: full.travel_error,
+        travel_unsupported: full.travel_unsupported,
+        upstream_error: full.upstream_error,
+      })
+
+      if (missing.length > 0) {
+        setUpstreamState('partial')
+        setUpstreamProblem(`${missing.join('、')}没取到`)
+        return
+      }
+      setUpstreamState('ok')
     } catch (err) {
-      setAliasMsg(err instanceof ApiError ? err.message : '保存别名失败')
+      setUpstreamState('failed')
+      setUpstreamProblem(err instanceof ApiError ? err.message : '网络请求失败')
     } finally {
-      setAliasBusy(false)
+      setUpstreamBusy(false)
     }
   }
 
-  const exportCredential = async () => {
-    setExportBusy(true)
-    setAliasMsg(null)
-    try {
-      const res = await api.exportAccount(uid)
-      const text = JSON.stringify(res.credential, null, 2) + '\n'
-      const blob = new Blob([text], { type: 'application/json' })
-      const href = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = href
-      link.download = res.file_name || `workbuddy-${uid}.json`
-      link.click()
-      URL.revokeObjectURL(href)
-    } catch (err) {
-      setAliasMsg(err instanceof ApiError ? err.message : '导出失败')
-    } finally {
-      setExportBusy(false)
-    }
-  }
+  const a = profile?.account
 
   return (
     <Modal title={`账号详情 · ${a ? displayName(a) : uid.slice(0, 8)}`} onClose={onClose} wide>
-      {loading && <Spinner label="正在查询上游…" />}
+      {loading && <Spinner label="正在读取本地凭证…" />}
       {error && <Alert kind="error">{error}</Alert>}
-      {profile?.upstream_error && <Alert kind="warn">上游查询失败：{profile.upstream_error}</Alert>}
+      {upstreamState === 'failed' && (
+        <Alert kind="error">
+          上游实时数据查询失败{upstreamProblem ? `：${upstreamProblem}` : ''}。下面的本地信息仍然可用，可以重试。
+        </Alert>
+      )}
+      {upstreamState === 'partial' && (
+        <Alert kind="warn">
+          上游部分数据没取到（{upstreamProblem}）。展示的是缓存值或空状态，本地操作不受影响。
+        </Alert>
+      )}
+      {!loading && upstreamState === 'idle' && !upstreamBusy && (
+        <div className="alert alert-info upstream-prompt">
+          <span>积分与猫档案来自上游实时接口，打开详情不会自动查询，下面的本地信息已经可用。</span>
+          <button className="btn btn-sm" onClick={() => void loadUpstream()}>
+            查询实时数据
+          </button>
+        </div>
+      )}
+      {upstreamBusy && (
+        <div className="text-faint" style={{ marginBottom: 10, fontSize: 12 }}>
+          <Spinner /> 正在向上游查询实时积分，本地信息已可查看。
+        </div>
+      )}
+      {upstreamState !== 'idle' && !upstreamBusy && (
+        <div className="upstream-prompt" style={{ marginBottom: 10 }}>
+          {upstreamState === 'ok' && <span className="hint text-faint">实时数据已更新。</span>}
+          <button className="btn btn-sm btn-ghost" onClick={() => void loadUpstream()}>
+            重新查询
+          </button>
+        </div>
+      )}
 
       {a && (
         <>
@@ -633,7 +767,12 @@ function AccountDetail({
                 {profile?.credits ? fmtNum(profile.credits.remain) : fmtNum(a.live_credits ?? a.credits)}
               </div>
               {profile?.credits && <div className="stat-sub">总量 {fmtNum(profile.credits.size)}</div>}
-              {profile?.credits_error && <div className="stat-sub text-danger">查询失败</div>}
+              {!profile?.credits && !profile?.credits_error && (
+                <div className="stat-sub">
+                  {upstreamState === 'idle' ? '列表缓存值' : upstreamState === 'failed' ? '未查询到' : '上游未返回'}
+                </div>
+              )}
+              {profile?.credits_error && <div className="stat-sub text-danger">查询失败（显示缓存值）</div>}
             </div>
             <div className="stat">
               <div className="stat-label">累计成功</div>
@@ -648,12 +787,28 @@ function AccountDetail({
             <div className="stat">
               <div className="stat-label">猫猫旅行</div>
               <div className="stat-value small" style={{ fontSize: 15 }}>
-                {profile?.buddy ? profile.buddy.name || '已领养' : profile?.buddy_error ? '查询失败' : '未领养'}
+                {upstreamState === 'idle'
+                  ? '未查询'
+                  : profile?.travel_unsupported
+                    ? '国际版不支持'
+                    : profile?.buddy_error
+                      ? '查询失败'
+                      : profile?.buddy
+                        ? profile.buddy.name || '已领养'
+                        : profile?.buddy === null
+                          ? '未领养'
+                          : '未取到'}
               </div>
               <div className="stat-sub">
                 {profile?.travel
                   ? `状态 ${profile.travel.state}${profile.travel.daily_limit_reached ? '（今日已派出）' : ''}`
-                  : '—'}
+                  : profile?.travel_error
+                    ? '旅行状态查询失败'
+                    : profile?.travel_unsupported
+                      ? '无成长中心接口'
+                      : upstreamState === 'idle'
+                        ? '未查询'
+                        : '—'}
               </div>
             </div>
           </div>
@@ -663,20 +818,26 @@ function AccountDetail({
             <dd className="mono">{a.uid}</dd>
             <dt>别名</dt>
             <dd>
-              <div className="page-actions" style={{ gap: 6 }}>
-                <input
-                  value={alias}
-                  maxLength={64}
-                  disabled={writeDisabled || aliasBusy}
-                  onChange={(e) => setAlias(e.target.value)}
-                  placeholder="给这个账号起个本地名字"
-                  style={{ maxWidth: 240 }}
-                />
-                <button className="btn btn-sm" disabled={writeDisabled || aliasBusy} onClick={() => void saveAlias()}>
-                  {aliasBusy ? <Spinner /> : '保存'}
-                </button>
-              </div>
-              {aliasMsg && <div className="text-faint" style={{ fontSize: 12, marginTop: 4 }}>{aliasMsg}</div>}
+              {a.alias ? (
+                <span>{a.alias}</span>
+              ) : (
+                <span className="text-faint">未设置（默认显示上游昵称）</span>
+              )}{' '}
+              <button
+                className="btn btn-ghost btn-sm"
+                style={{ padding: '0 4px', color: 'var(--accent)' }}
+                onClick={() => onEditAlias(a)}
+                disabled={writeDisabled || !a.has_file}
+                title={
+                  writeDisabled
+                    ? '只读模式，无法修改别名'
+                    : a.has_file
+                      ? '编辑本地别名'
+                      : '该账号没有本地凭证文件，无法保存别名'
+                }
+              >
+                修改
+              </button>
             </dd>
             <dt>昵称</dt>
             <dd>{a.nickname || '—'}</dd>
@@ -715,8 +876,17 @@ function AccountDetail({
       )}
 
       <div className="modal-foot">
-        <button className="btn" disabled={exportBusy || !a?.has_file} onClick={() => void exportCredential()} title="下载完整凭证 JSON，可在另一台用「导入凭证」恢复">
-          {exportBusy ? <Spinner /> : '导出凭证'}
+        <button
+          className="btn"
+          disabled={!a?.has_file}
+          onClick={() => a && onExport(a)}
+          title={
+            a?.has_file
+              ? '导出完整凭证 JSON，可在另一台用「导入凭证」恢复'
+              : '该账号没有本地凭证文件，无可导出内容'
+          }
+        >
+          导出凭证
         </button>
         <button className="btn" onClick={onClose}>
           关闭
@@ -726,19 +896,281 @@ function AccountDetail({
   )
 }
 
-/** ImportDialog 手工导入凭证（从别的机器迁移 / 复用 login.sh 产物）。 */
+/** AliasDialog 单独的别名编辑弹窗：不依赖上游，成功/失败就地反馈。 */
+function AliasDialog({
+  target,
+  writeDisabled,
+  onClose,
+  onSaved,
+}: {
+  target: Account
+  writeDisabled: boolean
+  onClose: () => void
+  onSaved: (uid: string, alias: string, msg: string) => void
+}) {
+  const [value, setValue] = useState(target.alias || '')
+  const [saved, setSaved] = useState(target.alias || '')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [done, setDone] = useState<string | null>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    inputRef.current?.focus()
+    inputRef.current?.select()
+  }, [])
+
+  const submit = async () => {
+    setError(null)
+    setDone(null)
+    setBusy(true)
+    try {
+      const res = await api.setAlias(target.uid, value.trim())
+      if (!res.ok) {
+        setError(res.message || '保存别名失败')
+        return
+      }
+      // 服务端会折叠内部空白，以返回值为准，避免列表/输入框和后端不一致。
+      const serverAlias = typeof res.data?.alias === 'string' ? res.data.alias : value.trim()
+      setValue(serverAlias)
+      setSaved(serverAlias)
+      setDone(res.message)
+      onSaved(target.uid, serverAlias, res.message)
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '保存别名失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const clear = async () => {
+    setError(null)
+    setDone(null)
+    setBusy(true)
+    try {
+      const res = await api.setAlias(target.uid, '')
+      if (!res.ok) {
+        setError(res.message || '清除别名失败')
+        return
+      }
+      setValue('')
+      setSaved('')
+      setDone(res.message)
+      onSaved(target.uid, '', res.message)
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '清除别名失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal
+      title="设置账号别名"
+      onClose={busy ? () => {} : onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose} disabled={busy}>
+            {done ? '完成' : '取消'}
+          </button>
+          <button
+            className="btn btn-primary"
+            onClick={() => void submit()}
+            disabled={busy || writeDisabled || !value.trim() || value.trim() === saved}
+            title={
+              writeDisabled
+                ? '只读模式'
+                : !value.trim()
+                  ? '别名不能为空，清空请用「清除别名」'
+                  : value.trim() === saved
+                    ? '和已保存的别名一样'
+                    : ''
+            }
+          >
+            {busy ? <Spinner /> : null}
+            保存别名
+          </button>
+        </>
+      }
+    >
+      {error && <Alert kind="error">{error}</Alert>}
+      {done && !error && <Alert kind="ok">{done}</Alert>}
+      {writeDisabled && <Alert kind="warn">服务端已开启只读模式，别名无法保存。</Alert>}
+      <div className="field">
+        <label htmlFor="alias-input">别名（最多 64 个字符）</label>
+        <input
+          id="alias-input"
+          ref={inputRef}
+          type="text"
+          value={value}
+          maxLength={64}
+          disabled={writeDisabled || busy}
+          aria-describedby="alias-hint"
+          onChange={(e) => {
+            setValue(e.target.value)
+            setDone(null)
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && value.trim() && !busy) void submit()
+          }}
+          placeholder={`给 ${displayName(target)} 起个本地名字`}
+        />
+        <div className="desc" id="alias-hint">
+          别名只写在这台机器的凭证文件里，刷新 token 不会被上游昵称覆盖；搜索框可以直接搜别名。
+        </div>
+      </div>
+      <div className="muted-box">
+        <div>UID：{target.uid}</div>
+        <div>上游昵称：{target.nickname || '—'}</div>
+        <div>当前别名：{saved || '（未设置）'}</div>
+      </div>
+      <div className="page-actions" style={{ marginTop: 12 }}>
+        <button
+          className="btn btn-sm"
+          onClick={() => void clear()}
+          disabled={busy || writeDisabled || !saved}
+          title={saved ? '清除后恢复显示上游昵称' : '当前没有设置别名'}
+        >
+          清除别名
+        </button>
+        <span className="hint text-faint">清除后立即恢复显示上游昵称。</span>
+      </div>
+    </Modal>
+  )
+}
+
+/** ExportDialog 导出确认：先说明凭证敏感性，再让用户选择下载。 */
+function ExportDialog({
+  target,
+  onClose,
+}: {
+  target: Account
+  onClose: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [done, setDone] = useState<string | null>(null)
+
+  const download = async () => {
+    setError(null)
+    // 重新发起时必须清掉上一次的成功提示，否则失败后仍显示「已下载」。
+    setDone(null)
+    setBusy(true)
+    try {
+      const res = await api.exportAccount(target.uid)
+      if (!res.ok) {
+        setError(res.message || '导出失败')
+        return
+      }
+      const text = JSON.stringify(res.credential, null, 2) + '\n'
+      const blob = new Blob([text], { type: 'application/json' })
+      const href = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = href
+      link.download = res.file_name || `workbuddy-${target.uid}.json`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      // 稍后释放，避免部分浏览器在点击后立刻取不到 blob。
+      setTimeout(() => URL.revokeObjectURL(href), 1000)
+      setDone(res.file_name || `workbuddy-${target.uid}.json`)
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '导出失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal
+      title="导出账号凭证"
+      onClose={busy ? () => {} : onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose} disabled={busy}>
+            {done ? '完成' : '取消'}
+          </button>
+          <button className="btn btn-primary" onClick={() => void download()} disabled={busy || !target.has_file}>
+            {busy ? <Spinner /> : null}
+            {done ? '再次下载' : '下载 JSON'}
+          </button>
+        </>
+      }
+    >
+      {error && <Alert kind="error">{error}</Alert>}
+      {done && <Alert kind="ok">已下载 {done}。可在另一台机器用「导入凭证」恢复。</Alert>}
+      <Alert kind="warn">
+        导出的文件包含可用的 <strong>accessToken / refreshToken</strong>，等同于该账号的登录凭证。
+        不要发到群聊、工单或公开仓库；用完请及时删除。
+      </Alert>
+      <dl className="kv">
+        <dt>账号</dt>
+        <dd>
+          {displayName(target)}
+          <span className="mono text-faint"> （{target.uid.slice(0, 8)}）</span>
+        </dd>
+        <dt>凭证文件</dt>
+        <dd className="mono">{target.file_name || '—'}</dd>
+        <dt>Refresh Token</dt>
+        <dd>{target.has_refresh_token ? '包含（可在新机器自动续期）' : '不含（过期后需重新登录）'}</dd>
+      </dl>
+      {!target.has_file && (
+        <div className="desc text-danger" style={{ marginTop: 10 }}>
+          该账号没有本地凭证文件，无法导出。
+        </div>
+      )}
+    </Modal>
+  )
+}
+
+/** ImportDialog 导入凭证：可直接选本地 JSON 文件，也可以粘贴。 */
 function ImportDialog({
   onClose,
   onDone,
-  onError,
 }: {
   onClose: () => void
   onDone: (msg: string) => void
-  onError: (msg: string) => void
 }) {
   const [raw, setRaw] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [fileName, setFileName] = useState<string | null>(null)
+  const [fileNote, setFileNote] = useState<string | null>(null)
+  const [fromFile, setFromFile] = useState(false)
+  const fileRef = useRef<HTMLInputElement>(null)
+
+  /** pickFile 读取用户选择的本机 JSON，填入文本框，让用户可以先核对再导入。 */
+  const pickFile = async (file: File | undefined) => {
+    if (!file) return
+    setError(null)
+    setFileNote(null)
+    setFileName(file.name)
+    if (file.size > 256 * 1024) {
+      // 选错文件时清掉上次从文件读进来的内容，避免用户误导入旧文件。
+      if (fromFile) setRaw('')
+      setFromFile(false)
+      setError('文件太大（超过 256 KB），看起来不像单个账号的凭证文件')
+      return
+    }
+    try {
+      const text = await file.text()
+      if (!text.trim()) {
+        if (fromFile) setRaw('')
+        setFromFile(false)
+        setError('文件是空的')
+        return
+      }
+      JSON.parse(text)
+      setRaw(text)
+      setFromFile(true)
+      setFileNote(`已读取 ${file.name}，确认内容无误后点「导入」。`)
+    } catch {
+      // 读失败只清掉「之前从文件读进来的」内容，不毁掉用户手输的文本。
+      if (fromFile) setRaw('')
+      setFromFile(false)
+      setError(`${file.name} 不是合法的 JSON，请检查文件是否完整`)
+    }
+  }
 
   const submit = async () => {
     setError(null)
@@ -748,9 +1180,7 @@ function ImportDialog({
       if (res.ok) onDone(res.message)
       else setError(res.message)
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : '导入失败'
-      setError(msg)
-      onError(msg)
+      setError(err instanceof ApiError ? err.message : '导入失败')
     } finally {
       setBusy(false)
     }
@@ -759,7 +1189,7 @@ function ImportDialog({
   return (
     <Modal
       title="导入账号凭证"
-      onClose={onClose}
+      onClose={busy ? () => {} : onClose}
       wide
       footer={
         <>
@@ -774,12 +1204,41 @@ function ImportDialog({
       }
     >
       {error && <Alert kind="error">{error}</Alert>}
+      {fileNote && <Alert kind="ok">{fileNote}</Alert>}
+
       <div className="field">
-        <label>粘贴凭证 JSON</label>
+        <label htmlFor="import-file">从文件导入</label>
+        <input
+          id="import-file"
+          ref={fileRef}
+          type="file"
+          accept=".json,application/json"
+          disabled={busy}
+          onChange={(e) => {
+            void pickFile(e.target.files?.[0])
+            // 清空 value，方便重复选择同一个文件
+            e.target.value = ''
+          }}
+        />
+        <div className="desc">
+          选择从另一台机器用「导出凭证」下载的文件，或 auths/workbuddy-*.json。读取后内容会填到下面的输入框，
+          可以先核对再导入。
+          {fileName && <span className="mono"> 已选：{fileName}</span>}
+        </div>
+      </div>
+
+      <div className="field">
+        <label htmlFor="import-json">或者粘贴凭证 JSON</label>
         <textarea
+          id="import-json"
           rows={12}
           value={raw}
-          onChange={(e) => setRaw(e.target.value)}
+          onChange={(e) => {
+            setRaw(e.target.value)
+            setFileNote(null)
+            // 手动改过内容后，就不再把它当作「来自文件」的内容。
+            setFromFile(false)
+          }}
           placeholder={`支持两种格式：
 
 1) workbuddy2api / 插件的嵌套格式（推荐，直接 cat auths/workbuddy-*.json 的内容）：
@@ -794,7 +1253,7 @@ function ImportDialog({
       </div>
       <div className="desc">
         导入后立即写入并热加载到账号池，<strong>无需重启</strong>。若无 refreshToken，该账号在 token
-        过期后必须重新登录。
+        过期后必须重新登录。凭证等同登录态，导入完成后请把原文件妥善保存或删除。
       </div>
     </Modal>
   )

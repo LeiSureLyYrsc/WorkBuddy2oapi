@@ -276,6 +276,8 @@ export interface AccountProfile {
   buddy_error?: string
   travel?: { state: string; daily_limit_reached: boolean; record_id: number; reward_credit: number }
   travel_error?: string
+  /** 国际版没有成长中心接口：属正常情况，不是查询失败。 */
+  travel_unsupported?: boolean
   upstream_error?: string
 }
 
