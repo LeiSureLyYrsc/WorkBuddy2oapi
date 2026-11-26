@@ -19,6 +19,7 @@ from .models import Account
 from .oauth import LoginManager
 from .pool import AccountPool
 from .pricing import PricingTable
+from .refresh import RefreshCoordinator
 from .scheduler import Scheduler
 from .session import StickyRouter
 from .tasks import TaskManager
@@ -44,6 +45,7 @@ class AppState:
     tasks: TaskManager
     logins: LoginManager
     scheduler: Scheduler
+    refresh: RefreshCoordinator = field(default_factory=RefreshCoordinator)
 
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False)
     started_at: float = field(default=0.0, init=False)
@@ -159,6 +161,8 @@ class AppState:
             sanitize=cfg.features.sanitize_blacklist_fingerprints,
             prompt_guard=cfg.prompt_guard,
         )
+        # 重建后同样注入账号派发守卫。
+        self.upstream.pool = self.pool
         # 让依赖旧引用的子系统改用新客户端
         self.logins.upstream = self.upstream
         self.scheduler.upstream = self.upstream
@@ -217,6 +221,8 @@ def build_state(config_path: str, version: str, web_dist: str = "") -> AppState:
     logger.info("启动加载 %d 个账号（来自 %s）", len(accounts), cfg.auth_dir)
 
     upstream = build_upstream(cfg)
+    # 账号派发守卫：upstream 在每次账号绑定的子请求前校验锁定状态与当前凭证。
+    upstream.pool = pool
     metrics = Collector(cfg.server.metrics_file if cfg.server.metrics_enabled else "")
     metrics.set_retention(cfg.server.metrics_retention_days * 86400)
     pricing = PricingTable(cfg.pricing_file)
@@ -231,11 +237,16 @@ def build_state(config_path: str, version: str, web_dist: str = "") -> AppState:
     if cfg.session_sticky.enabled:
         sticky.start_gc()
 
+    # 刷新协调器：聊天 / 保活 / 手动 / 批量和重新授权共享同一份单飞状态。
+    refresh = RefreshCoordinator()
+
     scheduler = Scheduler(
         pool=pool,
         upstream=upstream,
         config_provider=lambda: cm.current,
         save_account=store.save,
+        store=store,
+        coordinator=refresh,
     )
 
     state = AppState(
@@ -249,6 +260,7 @@ def build_state(config_path: str, version: str, web_dist: str = "") -> AppState:
         tasks=tasks,
         logins=logins,
         scheduler=scheduler,
+        refresh=refresh,
         version=version,
     )
     import time

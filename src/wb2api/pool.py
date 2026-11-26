@@ -19,7 +19,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
-from wb2api.models import Account, AccountStatus, iso
+from wb2api.models import (
+    REAUTH_REQUIRED_REASON,
+    Account,
+    AccountStatus,
+    iso,
+)
 from wb2api.fsutil import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -34,6 +39,12 @@ DEFAULT_IDLE_WEIGHT_MAX = 5.0
 DEFAULT_MIN_PICK_GAP = 0.1  # 100ms
 SESSION_DEAD_THRESHOLD = 3
 SESSION_DEAD_REASON = "12153 session dead"
+# 旧 state.json / 旧流程留下的禁用原因：他们本质上也是「凭证不可用」，
+# 展示层据此补出重新授权引导（不改变原有 reason 字段语义）。
+LEGACY_AUTH_REASONS = {
+    "12153 session dead": "session_expired",
+    "refresh session dead": "refresh_rejected",
+}
 SOFT_STREAK_SHIFT_MAX = 16
 PERSIST_LOG_EVERY = 12
 SCALE = 1_000_000
@@ -80,6 +91,15 @@ class _Entry:
     session_dead_fails: int = 0
     soft_rate_model: str = ""
     in_flight: int = 0
+    # 凭证失效锁定（重新授权前不服务）：与 disabled 同时生效，但额外携带
+    # 稳定错误码 / 时间戳，供控制台引导重新授权。
+    reauth_required: bool = False
+    auth_error_code: str = ""
+    auth_error_at: float = 0.0
+    # 凭证世代：同 UID 每次成功写入新凭证 +1。即使两次授权的 accessToken
+    # 字符串相同（测试夹具/上游复读），世代仍能区分「旧请求」与「新凭证」。
+    # 初值恒为 1，因此世代比较不必处理「0 = 未知」的歧义。
+    cred_generation: int = 1
 
 
 class AccountPool:
@@ -240,6 +260,69 @@ class AccountPool:
             self._by_uid[account.uid].account = account
             return
         self._by_uid[account.uid] = _Entry(account=account)
+
+    def credential_generation(self, uid: str) -> int:
+        """返回账号当前凭证世代（0 表示池内无此账号）。"""
+        with self._lock:
+            e = self._by_uid.get(uid)
+            return e.cred_generation if e else 0
+
+    def peek_credential_snapshot(self, uid: str) -> tuple[int, str, str]:
+        """返回 (世代, accessToken, refreshToken) 快照，用于判定过期结果。
+
+        读取时复制字符串：凭证对象可能被刷新就地改写，快照保证比较稳定。
+        """
+        with self._lock:
+            e = self._by_uid.get(uid)
+            if not e:
+                return 0, "", ""
+            return e.cred_generation, e.account.access_token, e.account.refresh_token
+
+    def install_credential(self, account: Account) -> bool:
+        """写入新凭证并推进世代、解除凭证失效锁定（重新授权成功后的唯一入口）。
+
+        只清除「凭证失效」这一类禁用（含旧版 12153/refresh session dead 原因），
+        人工禁用与冷却原因原样保留。返回是否推进了世代。
+        """
+        with self._lock:
+            e = self._by_uid.get(account.uid)
+            if e is None:
+                self._by_uid[account.uid] = _Entry(account=account)
+                self._save_locked()
+                return True
+            e.account = account
+            e.cred_generation += 1
+            if self._auth_lock_locked(e)[0]:
+                e.disabled = False
+                e.reason = ""
+                e.reauth_required = False
+                e.auth_error_code = ""
+                e.auth_error_at = 0.0
+            e.session_dead_fails = 0
+            self._dirty = True
+            self._save_locked()
+            return True
+
+    def replace_after_refresh(self, account: Account) -> bool:
+        """刷新结果写回：只换凭证与世代，**绝不解除凭证失效锁定/人工禁用**。
+
+        与 :meth:`install_credential`（仅 OAuth 重新授权成功路径）区分：刷新不能
+        让一个已被判定凭证失效的账号在没有重新授权的情况下恢复服务。冷却、熔断、
+        人工禁用原因同样原样保留。返回是否写入成功。
+        """
+        with self._lock:
+            e = self._by_uid.get(account.uid)
+            if e is None:
+                return False
+            if e.reauth_required:
+                logger.info("pool: 账号已要求重新授权，拒绝用刷新结果覆盖 uid=%s", account.uid)
+                return False
+            e.account = account
+            e.cred_generation += 1
+            e.session_dead_fails = 0
+            self._dirty = True
+            self._save_locked()
+            return True
 
     def sync_from_dir(self, accounts: list[Account]) -> None:
         """对齐池账号列表：新账号加入、消失的账号剔除并立即落盘。"""
@@ -598,6 +681,58 @@ class AccountPool:
             self._dirty = True
             return True
 
+    def lock_for_reauth(
+        self,
+        uid: str,
+        code: str,
+        *,
+        generation: int | None = None,
+        cred: tuple[str, str] | None = None,
+    ) -> bool:
+        """上游明确判定凭证失效时锁定账号（重新授权前不再发请求）。
+
+        ``generation``/``cred`` 是请求派发时抓取的凭证快照。只有当前凭证仍是
+        该快照时才真正锁定：在途旧请求失败不会覆盖刚完成的新授权
+        （即使新旧 accessToken 字符串相同，世代不同也会被丢弃）。
+        ``generation=None`` 表示未知世代（仅按 token 快照比较）。
+        返回是否由本次调用写入锁定。
+        """
+        with self._lock:
+            e = self._by_uid.get(uid)
+            if not e:
+                return False
+            current = (e.account.access_token, e.account.refresh_token)
+            if generation is not None and e.cred_generation != generation:
+                logger.info("pool: 忽略过期的凭证失效结果 uid=%s code=%s", uid, code)
+                return False
+            if cred is not None and cred != current:
+                logger.info("pool: 忽略已换发凭证后的旧失效结果 uid=%s code=%s", uid, code)
+                return False
+            if e.reauth_required:
+                # 已锁定：保留首次错误码与时间，不重复刷新。
+                return False
+            e.disabled = True
+            e.reauth_required = True
+            e.auth_error_code = code
+            e.auth_error_at = self.now_fn()
+            # 不覆盖可能存在的冷却/人工禁用原因：展示层按 reauth_required 单独给出
+            # 重新授权文案；仅当原因为空时补一个默认人话说明。
+            if not e.reason:
+                e.reason = REAUTH_REQUIRED_REASON
+            e.session_dead_fails = 0
+            self._dirty = True
+            # 锁定是「账号不可用」的强信号：立即落盘，避免进程退出后丢失。
+            self._save_locked()
+            return True
+
+    def auth_lock(self, uid: str) -> tuple[bool, str, str]:
+        """查询凭证失效锁定：(是否锁定, 错误码, ISO 时间)。"""
+        with self._lock:
+            e = self._by_uid.get(uid)
+            if not e:
+                return False, "", ""
+            return self._auth_lock_locked(e)
+
     def clear_session_dead(self, uid: str) -> None:
         """清除连续 12153 计数。"""
         with self._lock:
@@ -613,6 +748,10 @@ class AccountPool:
                 e.disabled = False
                 e.reason = ""
                 e.session_dead_fails = 0
+                e.reauth_required = False
+                e.auth_error_code = ""
+                e.auth_error_at = 0.0
+                e.auth_locked_cred = ()
                 self._dirty = True
 
     def reenable_if_credits(self, uid: str, remain: int) -> None:
@@ -759,6 +898,7 @@ class AccountPool:
             cool_kind = e.cool_kind
 
         disabled_reason = e.reason if e.disabled else ""
+        reauth_required, auth_code, auth_at = self._auth_lock_locked(e)
         return AccountStatus(
             uid=uid,
             nickname=e.account.nickname,
@@ -772,6 +912,9 @@ class AccountPool:
             soft_rate_model=e.soft_rate_model,
             disabled=e.disabled,
             disabled_reason=disabled_reason,
+            reauth_required=reauth_required,
+            auth_error_code=auth_code,
+            auth_error_at=auth_at,
             success_count=e.success_count,
             err_total=e.err_total,
             last_success=iso(e.last_success),
@@ -780,6 +923,15 @@ class AccountPool:
             breaker_fails=e.fails,
             breaker_until=iso(e.breaker_until),
         )
+
+    def _auth_lock_locked(self, e: _Entry) -> tuple[bool, str, str]:
+        """返回 (是否凭证失效, 稳定错误码, ISO 时间)；兼容旧版禁用原因。"""
+        if e.reauth_required:
+            return True, e.auth_error_code, iso(e.auth_error_at)
+        if e.disabled and e.reason in LEGACY_AUTH_REASONS:
+            at = iso(e.last_err) if e.last_err > 0 else ""
+            return True, LEGACY_AUTH_REASONS[e.reason], at
+        return False, "", ""
 
     # ---------------------------------------------------------------------------
     # 持久化与后台刷新
@@ -833,6 +985,10 @@ class AccountPool:
                 last_err=_parse_ts(s.get("last_err")),
                 last_success=_parse_ts(s.get("last_success")),
                 soft_streak=int(s.get("soft_streak", 0)),
+                reauth_required=bool(s.get("reauth_required", False)),
+                auth_error_code=str(s.get("auth_error_code", "")),
+                auth_error_at=_parse_ts(s.get("auth_error_at")),
+                cred_generation=max(0, int(s.get("cred_generation", 0) or 0)),
             )
             self._by_uid[uid] = e
 
@@ -882,6 +1038,14 @@ class AccountPool:
                 acc_dict["last_success"] = iso(e.last_success)
             if e.last_err > 0:
                 acc_dict["last_err"] = iso(e.last_err)
+            if e.reauth_required:
+                acc_dict["reauth_required"] = True
+                if e.auth_error_code:
+                    acc_dict["auth_error_code"] = e.auth_error_code
+                if e.auth_error_at > 0:
+                    acc_dict["auth_error_at"] = iso(e.auth_error_at)
+            if e.cred_generation > 0:
+                acc_dict["cred_generation"] = e.cred_generation
             accounts[uid] = acc_dict
         return {"accounts": accounts}
 

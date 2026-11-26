@@ -28,15 +28,18 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from wb2api.app_state import AppState
 from wb2api.chat_service import (
+    AccountReauthRequired,
     ChatBadRequest,
     NoHealthyAccount,
+    auth_error_code,
     chat_non_stream,
+    lock_account,
     open_stream_session,
 )
 from wb2api.cn_catalog import CN_CLI_MODELS
 from wb2api.deps import StateDep, require_api_key
-from wb2api.models import Account
-from wb2api.upstream import ModelInfo, ResourcePackage
+from wb2api.models import REAUTH_REQUIRED_CODE, REAUTH_REQUIRED_MESSAGE
+from wb2api.upstream import ModelInfo, ResourcePackage, UpstreamError, is_auth_error
 
 logger = logging.getLogger("wb2api.gateway")
 
@@ -92,6 +95,11 @@ def _openai_error(code: str, message: str) -> dict[str, Any]:
             "code": code,
         }
     }
+
+
+def _reauth_error() -> dict[str, Any]:
+    """凭证失效锁定统一错误体（OpenAI 503 + 稳定 code）。"""
+    return _openai_error(REAUTH_REQUIRED_CODE, REAUTH_REQUIRED_MESSAGE)
 
 
 def format_remaining_seconds(seconds: float | int) -> str:
@@ -173,6 +181,8 @@ async def _handle_chat(
             session = await open_stream_session(
                 state, body, max_rotate=3, pinned_uid=pinned_uid
             )
+        except AccountReauthRequired:
+            return JSONResponse(status_code=503, content=_reauth_error())
         except NoHealthyAccount as e:
             return JSONResponse(
                 status_code=503,
@@ -212,6 +222,8 @@ async def _handle_chat(
             state, body, max_rotate=3, pinned_uid=pinned_uid
         )
         return JSONResponse(status_code=status_code, content=resp_data)
+    except AccountReauthRequired:
+        return JSONResponse(status_code=503, content=_reauth_error())
     except NoHealthyAccount as e:
         return JSONResponse(
             status_code=503,
@@ -242,7 +254,11 @@ async def chat_completions(request: Request, state: StateDep) -> Response:
 
 @router.post("/v1/a/{uid}/chat/completions", dependencies=[Depends(require_api_key)])
 async def pinned_chat(uid: str, request: Request, state: StateDep) -> Response:
-    """指定账号固定路由聊天接口，供外层网关（如 9Router）按账号做外部分流。"""
+    """指定账号固定路由聊天接口，供外层网关（如 9Router）按账号做外部分流。
+
+    账号凭证失效锁定期间：直接返回 503 ``account_reauth_required``，
+    **绝不借用**同区域其他账号（避免把别人的额度/身份混进固定路由）。
+    """
     if not uid or not uid.strip():
         return JSONResponse(
             status_code=400,
@@ -253,6 +269,9 @@ async def pinned_chat(uid: str, request: Request, state: StateDep) -> Response:
             status_code=404,
             content=_openai_error("not_found", f"account not found: {uid}"),
         )
+    locked, _code, _at = state.pool.auth_lock(uid)
+    if locked:
+        return JSONResponse(status_code=503, content=_reauth_error())
     return await _handle_chat(request, state, pinned_uid=uid)
 
 
@@ -295,7 +314,7 @@ async def _fetch_dynamic_models_for_region(state: AppState, region: str) -> list
     """从健康账号拉取模型。None 为不可用；空列表是有效的 CN 可用模型集合。"""
     global _cn_catalog_owner
     async with _models_lock:
-        acct = state.pool.pick_by_region(region) if region == "cn" else None
+        acct = state.pool.pick_by_region(region)
         if region == "cn":
             owner = (state.upstream, acct.uid, acct.enterprise_id) if acct is not None else None
             if owner != _cn_catalog_owner:
@@ -313,11 +332,12 @@ async def _fetch_dynamic_models_for_region(state: AppState, region: str) -> list
         if last_fail > 0 and (now - last_fail) < MODELS_FAIL_COOLDOWN:
             return cached if region == "cn" and fetched_at > 0 else None
 
-        if region == "global":
-            acct = state.pool.pick_by_region(region)
         if acct is None:
             return None
 
+        # 快照按**实际将被发送**的凭证取（池内对象可能已被就地刷新）。
+        generation, _at, _rt = state.pool.peek_credential_snapshot(acct.uid)
+        snap = (acct.access_token, acct.refresh_token)
         try:
             infos = await state.upstream.fetch_models(acct)
             if not infos and region == "global":
@@ -338,8 +358,18 @@ async def _fetch_dynamic_models_for_region(state: AppState, region: str) -> list
             _models_fetched_at[region] = time.time()
             _models_last_fail[region] = 0.0
             return prefixed
-        except Exception:
-            if region == "global":
+        except Exception as e:
+            # 凭证失效：立即锁定并停止后续同账号探测（模型列表仍回退静态表）。
+            if is_auth_error(e):
+                code = auth_error_code(e) if isinstance(e, UpstreamError) else "upstream_401"
+                lock_account(
+                    state,
+                    acct.uid,
+                    code,
+                    generation=generation,
+                    cred=snap,
+                )
+            elif region == "global":
                 state.pool.note_error(acct.uid)
             _models_last_fail[region] = time.time()
             return cached if region == "cn" and fetched_at > 0 else None
@@ -425,6 +455,11 @@ async def accounts(state: StateDep) -> dict[str, Any]:
         }
         if st.nickname:
             a["nickname"] = st.nickname
+        if st.reauth_required:
+            a["reauth_required"] = True
+            a["auth_error_code"] = st.auth_error_code
+            if st.auth_error_at:
+                a["auth_error_at"] = st.auth_error_at
         if st.cooling and st.until:
             a["cool_until"] = st.until
             rem_sec = st.cool_remaining_sec
@@ -453,11 +488,62 @@ QUOTA_CACHE_TTL = 30.0  # 30 秒缓存
 QUOTA_PROBE_TIMEOUT = 15.0  # 15 秒总预算
 
 
+def _quota_map(packages: list[ResourcePackage]) -> dict[str, Any]:
+    """把套餐包列表转成控制台/9Router 的 quotas 映射（重名自动编号）。"""
+    quotas_map: dict[str, Any] = {}
+    seen: dict[str, int] = {}
+    for p in packages:
+        name = p.package_name
+        seen[name] = seen.get(name, 0) + 1
+        if seen[name] > 1:
+            name = f"{name} {seen[name]}"
+        quotas_map[name] = {
+            "packageName": p.package_name,
+            "total": p.cycle_capacity_size,
+            "used": p.cycle_capacity_used,
+            "remaining": p.cycle_capacity_remain,
+            "resetAt": p.cycle_end_time,
+            "recurring": p.recurring,
+        }
+    return quotas_map
+
+
+async def _probe_quota(state: AppState, uid: str) -> dict[str, Any]:
+    """单账号配额探测：从派发到判定都在本任务内完成。
+
+    * **派发前**重新取当前凭证并检查锁定（排队期间账号可能已被锁定/重新授权）；
+    * **响应内**立即判定凭证失效并锁定，不等其它账号的并发探测结束；
+    * 凭证失效对外只给稳定结构化原因，绝不回传上游原文。
+    """
+    if state.pool.auth_lock(uid)[0]:
+        return {"error": "account_reauth_required", "reauth_required": True}
+    acct = state.pool.peek_by_uid(uid)
+    if acct is None:
+        return {"error": "account not in pool; no credential available for a quota probe"}
+
+    generation, at, rt = state.pool.peek_credential_snapshot(uid)
+    cred = (acct.access_token or at, acct.refresh_token or rt)
+    try:
+        packages = await state.upstream.resource_packages(acct)
+    except BaseException as e:  # noqa: BLE001 - 任务内自处理，绝不上抛原始异常对象
+        if is_auth_error(e):
+            code = auth_error_code(e) if isinstance(e, UpstreamError) else "upstream_401"
+            locked = lock_account(state, uid, code, generation=generation, cred=cred)
+            result: dict[str, Any] = {"error": "account_reauth_required"}
+            if locked:
+                result["reauth_required"] = True
+            return result
+        if isinstance(e, (asyncio.CancelledError,)):
+            return {"error": "quota probe cancelled"}
+        return {"error": str(e)}
+    return {"quotas": _quota_map(packages)}
+
+
 async def _build_account_quotas(state: AppState) -> list[dict[str, Any]]:
-    """并发探测全部池内账号套餐包，受整体 15s 预算约束。"""
+    """并发探测全部池内账号套餐包（各账号独立判定），受整体 15s 预算约束。"""
     accounts = state.pool.list()
     out: list[dict[str, Any]] = []
-    need_probe: list[tuple[int, Account]] = []
+    need_probe: list[tuple[int, str]] = []
 
     for idx, st in enumerate(accounts):
         rem_sec = st.cool_remaining_sec
@@ -493,72 +579,47 @@ async def _build_account_quotas(state: AppState) -> list[dict[str, Any]]:
 
         out.append(row)
 
-        acct = state.pool.peek_by_uid(st.uid)
-        if acct is None:
-            row["error"] = "account not in pool; no credential available for a quota probe"
+        # 快速跳过（真实判定在 _probe_quota 派发前再复核一次）。
+        if st.reauth_required:
+            row["error"] = "account_reauth_required"
+            row["reauth_required"] = True
             continue
         if st.cooling:
             row["error"] = "cooling: quota probe skipped to avoid extending rate limit"
             continue
+        if state.pool.peek_by_uid(st.uid) is None:
+            row["error"] = "account not in pool; no credential available for a quota probe"
+            continue
 
-        need_probe.append((idx, acct))
+        need_probe.append((idx, st.uid))
 
     if not need_probe:
         return out
 
-    async def _probe(target: Account) -> list[ResourcePackage]:
-        return await state.upstream.resource_packages(target)
-
-    tasks = [asyncio.create_task(_probe(acct)) for _, acct in need_probe]
+    tasks = [asyncio.create_task(_probe_quota(state, uid)) for _, uid in need_probe]
 
     try:
         results = await asyncio.wait_for(
             asyncio.gather(*tasks, return_exceptions=True),
             timeout=QUOTA_PROBE_TIMEOUT,
         )
-        for (row_idx, _), res in zip(need_probe, results):
+        for (row_idx, _uid), res in zip(need_probe, results):
             if isinstance(res, BaseException):
-                out[row_idx]["error"] = str(res)
-            else:
-                quotas_map: dict[str, Any] = {}
-                seen: dict[str, int] = {}
-                for p in res:
-                    name = p.package_name
-                    seen[name] = seen.get(name, 0) + 1
-                    if seen[name] > 1:
-                        name = f"{name} {seen[name]}"
-                    quotas_map[name] = {
-                        "packageName": p.package_name,
-                        "total": p.cycle_capacity_size,
-                        "used": p.cycle_capacity_used,
-                        "remaining": p.cycle_capacity_remain,
-                        "resetAt": p.cycle_end_time,
-                        "recurring": p.recurring,
-                    }
-                out[row_idx]["quotas"] = quotas_map
+                # 任务内部已自处理；极端情况下（取消/意外）也只给稳定原因。
+                out[row_idx]["error"] = "quota probe failed"
+                continue
+            out[row_idx].update(res)
     except asyncio.TimeoutError:
-        for (row_idx, _), task in zip(need_probe, tasks):
+        for (row_idx, _uid), task in zip(need_probe, tasks):
             if task.done() and not task.cancelled():
                 try:
                     res = task.result()
-                    quotas_map = {}
-                    seen = {}
-                    for p in res:
-                        name = p.package_name
-                        seen[name] = seen.get(name, 0) + 1
-                        if seen[name] > 1:
-                            name = f"{name} {seen[name]}"
-                        quotas_map[name] = {
-                            "packageName": p.package_name,
-                            "total": p.cycle_capacity_size,
-                            "used": p.cycle_capacity_used,
-                            "remaining": p.cycle_capacity_remain,
-                            "resetAt": p.cycle_end_time,
-                            "recurring": p.recurring,
-                        }
-                    out[row_idx]["quotas"] = quotas_map
-                except Exception as e:
-                    out[row_idx]["error"] = str(e)
+                    if isinstance(res, BaseException):
+                        out[row_idx]["error"] = "quota probe failed"
+                    else:
+                        out[row_idx].update(res)
+                except Exception:  # noqa: BLE001
+                    out[row_idx]["error"] = "quota probe failed"
             else:
                 task.cancel()
                 if out[row_idx].get("quotas") is None and not out[row_idx].get("error"):

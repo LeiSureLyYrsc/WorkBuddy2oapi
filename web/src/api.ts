@@ -1,4 +1,8 @@
-// api.ts 后端接口封装。所有请求携带 Cookie（同源），并统一处理 401 → 跳登录。
+// api.ts 后端接口封装。所有请求携带 Cookie（同源）。
+//
+// 401 的处理约定（与后端契约一致）：
+//   只有控制台会话失效（FastAPI 规范体 detail.code === 'unauthorized'）才算「需要重新登录」；
+//   账号维度的上游错误即使带 401，也只是业务错误，绝不能把管理员踢出控制台。
 import type {
   AccountProfile,
   AccountsResponse,
@@ -7,6 +11,7 @@ import type {
   ConfigResponse,
   Credits,
   DeleteAccountResult,
+  LoginSession,
   ModelsResponse,
   OpResult,
   Overview,
@@ -16,10 +21,9 @@ import type {
   SystemInfo,
   TaskListResponse,
   TaskView,
-  LoginSession,
 } from './types'
 
-/** ApiError 携带 HTTP 状态码，便于调用方区分 401 / 403 / 502。 */
+/** ApiError 携带 HTTP 状态码与后端业务 code，便于调用方区分 401 / 403 / 409 / 502。 */
 export class ApiError extends Error {
   status: number
   code?: string
@@ -30,10 +34,66 @@ export class ApiError extends Error {
   }
 }
 
-/** onUnauthorized 由 App 注入：收到 401 时切回登录页。 */
+/** onUnauthorized 由 App 注入：收到控制台 401 时进入「会话过期」流程（不卸载路由）。 */
 let onUnauthorized: (() => void) | null = null
 export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn
+}
+
+/**
+ * notifyUnauthorized 通知上层会话失效。
+ * 去重放在 App 侧（authNotice 只发一次），因为「稍后处理」后用户仍可能主动操作，
+ * 那时应当再次提示，而不是被 api.ts 的永久标记吞掉。
+ */
+function notifyUnauthorized() {
+  onUnauthorized?.()
+}
+
+/** detailCode 读取 FastAPI 规范错误体与旧版错误体里的业务 code。 */
+function detailCode(payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return ''
+  const obj = payload as Record<string, unknown>
+  const detail = obj.detail
+  if (detail && typeof detail === 'object') {
+    const code = (detail as Record<string, unknown>).code
+    if (typeof code === 'string') return code
+  }
+  if (typeof obj.code === 'string') return obj.code
+  return ''
+}
+
+/** isConsoleUnauthorized 判断响应是否是「控制台会话失效」。 */
+function isConsoleUnauthorized(status: number, payload: unknown): boolean {
+  return status === 401 && detailCode(payload) === 'unauthorized'
+}
+
+/** parseError 把两种错误体（规范 detail 与旧版 error/message）统一成可读文案。 */
+function parseError(status: number, payload: unknown): { message: string; code?: string } {
+  const fallback = `请求失败（HTTP ${status}）`
+  if (!payload || typeof payload !== 'object') {
+    return { message: fallback }
+  }
+  const obj = payload as Record<string, unknown>
+  const detail = obj.detail
+  if (typeof detail === 'string' && detail) {
+    return { message: detail, code: typeof obj.code === 'string' ? obj.code : undefined }
+  }
+  if (detail && typeof detail === 'object') {
+    const d = detail as Record<string, unknown>
+    const msg =
+      (typeof d.error === 'string' && d.error) ||
+      (typeof d.message === 'string' && d.message) ||
+      (typeof d.detail === 'string' && d.detail) ||
+      ''
+    const code = typeof d.code === 'string' ? d.code : undefined
+    if (msg) return { message: msg, code }
+  }
+  // 单账号操作结果（OpResult）用 message，标准错误用 error，两者都要读。
+  const msg =
+    (typeof obj.error === 'string' && obj.error) ||
+    (typeof obj.message === 'string' && obj.message) ||
+    ''
+  return { message: msg || fallback, code: typeof obj.code === 'string' ? obj.code : undefined }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -49,10 +109,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers,
   })
 
-  if (res.status === 401 && !path.startsWith('/api/session') && path !== '/api/login') {
-    onUnauthorized?.()
-  }
-
   const text = await res.text()
   let payload: unknown = null
   if (text) {
@@ -63,12 +119,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
   }
 
+  if (
+    isConsoleUnauthorized(res.status, payload) &&
+    !path.startsWith('/api/session') &&
+    path !== '/api/login'
+  ) {
+    notifyUnauthorized()
+  }
+
   if (!res.ok) {
-    // 错误体有两种形态：标准错误用 error，单账号操作结果（OpResult）用 message。
-    // 两者都要读，否则导入凭证这类接口的具体原因会被通用的「请求失败」盖掉。
-    const obj = (payload ?? {}) as { error?: string; message?: string; code?: string }
-    const detail = obj.error || obj.message || `请求失败（HTTP ${res.status}）`
-    throw new ApiError(res.status, detail, obj.code)
+    const { message, code } = parseError(res.status, payload)
+    throw new ApiError(res.status, message, code)
   }
   return payload as T
 }
@@ -106,6 +167,9 @@ export const api = {
     del<DeleteAccountResult>(`/api/accounts/${encodeURIComponent(uid)}?confirm=${encodeURIComponent(uid)}`),
   importAccount: (payload: Record<string, unknown>) => post<OpResult>('/api/accounts/import', payload),
   syncAccounts: () => post<SyncResult>('/api/accounts/sync'),
+  /** 对已有账号重新发起授权：复用登录会话与轮询接口，成功后会带回 target_uid。 */
+  accountReauth: (uid: string) =>
+    post<LoginSession>(`/api/accounts/${encodeURIComponent(uid)}/reauth`),
 
   accountCheckin: (uid: string) => post<OpResult>(`/api/accounts/${encodeURIComponent(uid)}/checkin`),
   accountRefresh: (uid: string) => post<OpResult>(`/api/accounts/${encodeURIComponent(uid)}/refresh`),
@@ -126,7 +190,7 @@ export const api = {
   tasks: () => get<TaskListResponse>('/api/tasks'),
   task: (id: string) => get<TaskView>(`/api/tasks/${encodeURIComponent(id)}`),
 
-  // 网页登录
+  // 网页登录（新增账号与重新授权共用）
   loginStart: (region: 'cn' | 'global') => post<LoginSession>('/api/login/start', { region }),
   loginPoll: (id: string) => post<LoginSession>(`/api/login/${encodeURIComponent(id)}/poll`),
   loginStatus: (id: string) => get<LoginSession>(`/api/login/${encodeURIComponent(id)}`),
@@ -214,15 +278,15 @@ export function streamChat(
     .then(async (res) => {
       if (!res.ok) {
         const text = await res.text()
-        let msg = `请求失败（HTTP ${res.status}）`
+        let payloadObj: unknown = null
         try {
-          const obj = JSON.parse(text) as { error?: string }
-          if (obj.error) msg = obj.error
+          payloadObj = JSON.parse(text)
         } catch {
-          /* 非 JSON 响应：保留默认文案 */
+          payloadObj = { error: text }
         }
-        if (res.status === 401) onUnauthorized?.()
-        onError(msg)
+        const { message } = parseError(res.status, payloadObj)
+        if (isConsoleUnauthorized(res.status, payloadObj)) notifyUnauthorized()
+        onError(message)
         onClose()
         return
       }

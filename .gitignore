@@ -32,4 +32,6 @@ build/
 *.swp
 .idea/
 .vscode/
-/tests
+/tests/*
+!/tests/test_account_reauth.py
+!/tests/browser_account_recovery.py

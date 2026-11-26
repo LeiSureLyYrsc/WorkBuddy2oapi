@@ -27,6 +27,27 @@ def normalize_region(s: str) -> str:
     raise ValueError(f"未知区域 {s!r}（可选 cn | global）")
 
 
+def sanitize_login_error(err: BaseException, fallback: str) -> str:
+    """把登录链路异常折叠成可对外的稳定人话（绝不回传上游原文）。
+
+    只有明确属于凭证/会话失效的上游错误才给出专用提示；其余统一 fallback，
+    避免把 requestId、上游响应体或网络细节带到浏览器。
+    """
+    try:
+        from .upstream import ErrKind, UpstreamError
+
+        if isinstance(err, UpstreamError):
+            if err.kind == ErrKind.session_dead:
+                return "授权凭证已失效，请重新发起登录"
+            if err.kind == ErrKind.fingerprint:
+                return "请求被上游指纹校验拒绝，请稍后重试"
+            if err.status == 401 or err.status == 403:
+                return "授权被上游拒绝，请重新发起登录"
+    except Exception:  # noqa: BLE001 - 脱敏路径本身绝不能抛错
+        pass
+    return fallback
+
+
 class LoginManager:
     """设备授权登录会话管理器（线程安全）。"""
 
@@ -43,10 +64,18 @@ class LoginManager:
         self._updated_times: dict[str, float] = {}
         self._active_id: str = ""
 
-    async def start(self, region: str) -> LoginSession:
-        """发起一次登录：申请 state 与授权 URL，创建并激活会话。"""
+    async def start(self, region: str, *, target_uid: str = "") -> LoginSession:
+        """发起一次登录：申请 state 与授权 URL，创建并激活会话。
+
+        ``target_uid`` 非空表示这是对既有账号的「重新授权」：会话绑定该账号，
+        提交时必须校验 UID 与区域身份，成功后才替换原凭证。
+        失败时只抛出脱敏后的稳定提示，绝不把上游原文带给浏览器。
+        """
         norm_region = normalize_region(region)
-        state, auth_url = await self.upstream.start_login(norm_region)
+        try:
+            state, auth_url = await self.upstream.start_login(norm_region)
+        except Exception as e:  # noqa: BLE001
+            raise ValueError(sanitize_login_error(e, "发起登录失败，请稍后重试")) from e
 
         session_id = secrets.token_hex(16)
         now_f = time.time()
@@ -60,6 +89,7 @@ class LoginManager:
             message="请在浏览器中打开授权链接并完成登录，然后点击「我已完成登录」",
             created_at=now_str,
             updated_at=now_str,
+            target_uid=target_uid,
         )
 
         with self._lock:
@@ -86,6 +116,9 @@ class LoginManager:
             token = self._cn_tokens.get(id)
             if region == "cn":
                 self._polling_cn.add(id)
+
+        # 会话是否绑定既有账号：绑定会话的失败信息必须脱敏（不回传上游原文）。
+        targeted = bool(sess.target_uid)
 
         try:
             if region == "cn":
@@ -123,7 +156,12 @@ class LoginManager:
                 self._expire_locked(sess, time.time())
                 if sess.status == "pending":
                     sess.status = "error"
-                    sess.message = str(e)
+                    # 重新授权会话：只给稳定人话，避免泄露上游原文/凭证细节。
+                    sess.message = (
+                        sanitize_login_error(e, "授权未完成，请重新发起登录")
+                        if targeted
+                        else str(e)
+                    )
                     sess.updated_at = now_iso()
                     self._updated_times[id] = time.time()
                 self._cn_tokens.pop(id, None)
@@ -188,6 +226,23 @@ class LoginManager:
                 sess.restart = restart
                 sess.updated_at = now_iso()
                 self._updated_times[id] = time.time()
+            if self._active_id == id:
+                self._active_id = ""
+
+    def fail(self, id: str, message: str = "") -> None:
+        """把会话翻转为失败：``saved`` 恒为 false，消息必须是已脱敏的人话。"""
+        with self._lock:
+            sess = self._sessions.get(id)
+            if sess is None:
+                return
+            sess.status = "error"
+            sess.saved = False
+            sess.file = ""
+            sess.message = message or "操作失败，请重试"
+            sess.updated_at = now_iso()
+            self._updated_times[id] = time.time()
+            self._cn_tokens.pop(id, None)
+            self._accounts.pop(id, None)
             if self._active_id == id:
                 self._active_id = ""
 

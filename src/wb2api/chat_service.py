@@ -18,10 +18,16 @@ import httpx
 
 from .app_state import AppState
 from .metrics import Delta as MetricsDelta
-from .models import Account, split_region_prefix
+from .models import (
+    REAUTH_REQUIRED_CODE,
+    REAUTH_REQUIRED_MESSAGE,
+    Account,
+    split_region_prefix,
+)
 from .session import extract_key
+from .refresh import get_coordinator
 from .sse import aggregate, normalize_frame
-from .upstream import ErrKind, UpstreamError, classify
+from .upstream import ErrKind, UpstreamError, auth_envelope_code, auth_error_code, classify, is_auth_error
 
 logger = logging.getLogger("wb2api.chat")
 
@@ -30,8 +36,35 @@ _chat_seq = 0
 _not_found_cooldown = 60.0  # 上游 404 固定短冷却
 
 
+def lock_account(
+    state: AppState,
+    uid: str,
+    code: str,
+    *,
+    generation: int | None = None,
+    cred: tuple[str, str] | None = None,
+) -> bool:
+    """按请求派发时的凭证快照锁定账号，过期结果自动丢弃。"""
+    return state.pool.lock_for_reauth(uid, code, generation=generation, cred=cred)
+
+
+def is_auth_locked(state: AppState, uid: str) -> bool:
+    """报告账号当前是否处于「必须重新授权」锁定。"""
+    locked, _, _ = state.pool.auth_lock(uid)
+    return locked
+
+
 class NoHealthyAccount(Exception):
     """所有账号不可用（冷却/禁用/占满）。"""
+
+
+class AccountReauthRequired(Exception):
+    """账号凭证已失效，必须先重新授权（固定路由不得借用其他账号）。"""
+
+    def __init__(self, uid: str, code: str = "") -> None:
+        super().__init__(REAUTH_REQUIRED_MESSAGE)
+        self.uid = uid
+        self.code = code or REAUTH_REQUIRED_CODE
 
 
 class ChatBadRequest(Exception):
@@ -40,6 +73,10 @@ class ChatBadRequest(Exception):
     def __init__(self, message: str, status: int = 400) -> None:
         super().__init__(message)
         self.status = status
+
+
+class ChatUpstreamParse(Exception):
+    """上游返回了无法解析的流（对外仅暴露稳定错误码，不带原文）。"""
 
 
 # ---------------------------------------------------------------------------
@@ -184,8 +221,22 @@ def _peek(body: bytes) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-def apply_error_policy(state: AppState, uid: str, kind: ErrKind, resp_body: str, model: str) -> None:
-    """按错误分类施加冷却/禁用/熔断（对齐旧网关 applyErrorPolicy）。"""
+def apply_error_policy(
+    state: AppState,
+    uid: str,
+    kind: ErrKind,
+    resp_body: str,
+    model: str,
+    *,
+    status: int = 0,
+    generation: int = 0,
+    cred: tuple[str, str] | None = None,
+) -> None:
+    """按错误分类施加冷却/禁用/熔断（对齐旧网关 applyErrorPolicy）。
+
+    凭证失效（auth / 首次确认的 12153）走 ``lock_account``：这是永久锁定，
+    只有重新授权才能解除；其它类别保持原有冷却/熔断语义不变。
+    """
     pool = state.pool
     soft = state.cfg.cooldown.soft_rate_seconds
     if kind == ErrKind.hard_credit:
@@ -199,35 +250,48 @@ def apply_error_policy(state: AppState, uid: str, kind: ErrKind, resp_body: str,
         else:
             pool.cooldown(uid, "soft_rate", soft, "429 rate limit")
     elif kind == ErrKind.session_dead:
-        pool.note_session_dead(uid)
+        # 结构化 12153 一旦确认即锁定（不再等连续 3 次）。
+        lock_account(state, uid, "session_expired", generation=generation, cred=cred)
+    elif kind == ErrKind.auth:
+        lock_account(
+            state,
+            uid,
+            "upstream_403" if status == 403 else "upstream_401",
+            generation=generation,
+            cred=cred,
+        )
     elif kind == ErrKind.not_found:
         pool.cooldown(uid, "soft_rate", _not_found_cooldown, "upstream 404")
     elif kind == ErrKind.server:
         pool.note_error(uid)
-    # bad_params / client / none：只换号不罚
+    # bad_params / client / fingerprint / none：只换号不罚
 
 
-async def _refresh_if_needed(state: AppState, account: Account) -> bool:
-    """token 临近过期则刷新；成功返回 True，session 失效返回 False。"""
+async def _refresh_if_needed(state: AppState, account: Account) -> Account | None:
+    """token 临近过期则刷新；返回可立即使用的当前凭证，不可用返回 None。
+
+    统一走进程级 ``RefreshCoordinator``（同 UID 单飞 + 克隆刷新 + 世代护栏），
+    因此并发聊天不会把同一个 refresh token 发两次，也不会就地改写池内对象。
+    刷新被上游明确拒绝（401 / 凭证过期 403 / 无 accessToken）时立即锁定账号。
+    """
     if not account.needs_refresh(600):
-        return True
+        return account
+    coordinator = get_coordinator(state)
     try:
-        await state.upstream.refresh_token(account)
+        return await coordinator.refresh(
+            uid=account.uid,
+            pool=state.pool,
+            upstream=state.upstream,
+            store=state.store,
+        )
     except UpstreamError as e:
-        if e.kind == ErrKind.session_dead:
-            state.pool.disable(account.uid, "refresh session dead")
-        else:
-            state.pool.note_error(account.uid)
-        return False
+        if is_auth_error(e):
+            return None
+        logger.warning("refresh uid=%s error: %s", account.uid, e)
+        return None
     except Exception as e:  # noqa: BLE001
         logger.warning("refresh uid=%s error: %s", account.uid, e)
-        state.pool.note_error(account.uid)
-        return False
-    try:
-        state.store.save(account)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("chat refresh uid=%s: save auth failed: %s", account.uid, e)
-    return True
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +307,9 @@ class _Prepared:
     sticky_uid: str
     sess_key: str
     tried: set[str] = field(default_factory=set)
+    # 请求派发时的凭证世代/快照：流中迟到的失效结果不得锁定新凭证。
+    generation: int = 0
+    cred: tuple[str, str] = ("", "")
 
 
 class _Lease:
@@ -300,7 +367,7 @@ async def open_stream(
     """轮转选中账号并打开上游 SSE 流。
 
     成功返回 _Prepared（调用方负责遍历 response.aiter_lines() 并在结束时 release）。
-    失败抛 NoHealthyAccount。
+    失败抛 NoHealthyAccount；固定路由的上游凭证失效抛 AccountReauthRequired。
     """
     _stream, region, bare, _client_model = peek_model(body)
     pool = state.pool
@@ -314,8 +381,14 @@ async def open_stream(
             resolved = state.sticky.resolve(sess_key)
             sticky_uid = resolved or ""
 
+    # 固定路由：账号已锁定凭证失效时直接拒绝，绝不借用同区域其他账号。
+    if pinned_uid:
+        locked, code, _at = pool.auth_lock(pinned_uid)
+        if locked:
+            raise AccountReauthRequired(pinned_uid, code)
+
     tried: set[str] = set()
-    last_err: Exception | None = None
+    seen_errors: list[UpstreamError] = []
     turn_id = uuid.uuid4().hex
     conversation_id = conversation_id or uuid.uuid4().hex
 
@@ -326,13 +399,26 @@ async def open_stream(
         tried.add(acct.uid)
         lease = _Lease(state, acct.uid)
         try:
-            if not await _refresh_if_needed(state, acct):
+            refreshed = await _refresh_if_needed(state, acct)
+            if refreshed is None:
                 lease.release()
                 if sticky_uid and acct.uid == sticky_uid:
                     if sess_key:
                         state.sticky.unbind(sess_key)
                     sticky_uid = ""
+                if pinned_uid and acct.uid == pinned_uid:
+                    locked, code, _at = pool.auth_lock(acct.uid)
+                    if locked:
+                        raise AccountReauthRequired(acct.uid, code)
                 continue
+            acct = refreshed
+
+            # 请求派发前的凭证快照（刷新之后取）：过期结果（含同 token 字符串的
+            # 旧请求）不得锁定已经更新的凭证。
+            generation, at, rt = pool.peek_credential_snapshot(acct.uid)
+            cred_snapshot = (
+                (acct.access_token, acct.refresh_token) if (acct.access_token or acct.refresh_token) else (at, rt)
+            )
 
             try:
                 resp, status, raw = await state.upstream.chat_stream(
@@ -340,11 +426,15 @@ async def open_stream(
                 )
             except UpstreamError as e:
                 lease.release()
-                last_err = e
+                seen_errors.append(e)
+                if is_auth_error(e):
+                    lock_account(state, acct.uid, auth_error_code(e), generation=generation, cred=cred_snapshot)
                 if sticky_uid and acct.uid == sticky_uid:
                     if sess_key:
                         state.sticky.unbind(sess_key)
                     sticky_uid = ""
+                if pinned_uid and acct.uid == pinned_uid and is_auth_locked(state, acct.uid):
+                    raise AccountReauthRequired(acct.uid) from e
                 continue
 
             if status >= 400 or resp is None:
@@ -353,13 +443,24 @@ async def open_stream(
                 kind = classify(status, resp_body, cn_chat=cn)
                 if cn and kind == ErrKind.bad_params:
                     raise ChatBadRequest(resp_body[:500] or "上游拒绝聊天参数")
-                last_err = UpstreamError(kind=kind, status=status, msg=resp_body)
-                apply_error_policy(state, acct.uid, kind, resp_body, bare)
+                seen_errors.append(UpstreamError(kind=kind, status=status, msg=resp_body))
+                apply_error_policy(
+                    state,
+                    acct.uid,
+                    kind,
+                    resp_body,
+                    bare,
+                    status=status,
+                    generation=generation,
+                    cred=cred_snapshot,
+                )
                 lease.release()
                 if sticky_uid and acct.uid == sticky_uid:
                     if sess_key:
                         state.sticky.unbind(sess_key)
                     sticky_uid = ""
+                if pinned_uid and acct.uid == pinned_uid and is_auth_locked(state, acct.uid):
+                    raise AccountReauthRequired(acct.uid)
                 continue
 
             pool.note_success(acct.uid)
@@ -372,15 +473,17 @@ async def open_stream(
                 sticky_uid=sticky_uid,
                 sess_key=sess_key,
                 tried=tried,
+                generation=generation,
+                cred=cred_snapshot,
             )
         except Exception:
             lease.release()
             raise
 
-    msg = "all accounts unavailable (cooling/disabled)"
-    if last_err is not None:
-        msg += ": " + str(last_err)
-    raise NoHealthyAccount(msg)
+    # 对外只暴露稳定分类，绝不把上游原文（可能含请求/账号上下文）拼进错误。
+    kinds = sorted({e.kind.value for e in seen_errors}) if seen_errors else []
+    detail = f" ({', '.join(kinds)})" if kinds else ""
+    raise NoHealthyAccount("all accounts unavailable (cooling/disabled)" + detail)
 
 
 # ---------------------------------------------------------------------------
@@ -395,23 +498,56 @@ async def chat_non_stream(
     max_rotate: int = 3,
     pinned_uid: str = "",
 ) -> tuple[int, dict[str, Any], ChatStat]:
-    """非流式：轮转打开上游流并本地聚合为单个响应。"""
+    """非流式：轮转打开上游流并本地聚合为单个响应。
+
+    聚合过程中若遇到结构化凭证失效信封，立即锁定账号并返回 OpenAI 错误体，
+    绝不把「空 content 的 200」当成正常补全。
+    """
     _stream, region, bare, client_model = peek_model(body)
     st = ChatStat(start=time.time(), model=bare or "-", mode="sync", echo_model=client_model)
     prepared = await open_stream(state, body, max_rotate=max_rotate, pinned_uid=pinned_uid)
     st.uid = prepared.uid
     lease = _Lease(state, prepared.uid)
     stream = prepared.response
+    auth_code = ""
+
     try:
 
         async def _lines() -> AsyncIterator[str]:
-            nonlocal stream
+            nonlocal auth_code
             if stream is None:
                 return
             async for line in _iter_lines(state, stream):
+                auth_code = auth_code or _auth_code_from_sse_line(line)
                 yield line
 
-        resp = await aggregate(_lines(), echo_model=st.echo_model, cn=not prepared.account.is_global())
+        try:
+            resp = await aggregate(_lines(), echo_model=st.echo_model, cn=not prepared.account.is_global())
+        except ValueError as e:
+            if auth_code:
+                lock_account(
+                    state,
+                    prepared.uid,
+                    auth_code,
+                    generation=prepared.generation,
+                    cred=prepared.cred,
+                )
+                st.status = 503
+                return 503, _auth_error_body(), st
+            st.status = 502
+            raise ChatUpstreamParse(str(e)) from e
+
+        if auth_code:
+            lock_account(
+                state,
+                prepared.uid,
+                auth_code,
+                generation=prepared.generation,
+                cred=prepared.cred,
+            )
+            st.status = 503
+            return 503, _auth_error_body(), st
+
         usage = resp.get("usage")
         if isinstance(usage, dict):
             st.usage = usage
@@ -425,6 +561,31 @@ async def chat_non_stream(
             pass
         lease.release()
         st.done(state)
+
+
+def _auth_code_from_sse_line(line: str) -> str:
+    """从单行 SSE 数据里提取结构化凭证失效码（只认 JSON 字段，不认正文文字）。"""
+    trimmed = line.strip()
+    if trimmed.startswith("data:"):
+        trimmed = trimmed[5:].strip()
+    if not trimmed or trimmed == "[DONE]" or not trimmed.startswith("{"):
+        return ""
+    try:
+        obj = json.loads(trimmed)
+    except ValueError:
+        return ""
+    return auth_envelope_code(obj)
+
+
+def _auth_error_body() -> dict[str, Any]:
+    """凭证失效的统一错误体（可对外的稳定 code，不含上游原文）。"""
+    return {
+        "error": {
+            "message": REAUTH_REQUIRED_MESSAGE,
+            "type": "api_error",
+            "code": REAUTH_REQUIRED_CODE,
+        }
+    }
 
 
 async def _iter_lines(state: AppState, response: httpx.Response) -> AsyncIterator[str]:
@@ -461,7 +622,11 @@ class StreamSession:
     closed: bool = False
 
     async def frames(self) -> AsyncIterator[str]:
-        """产出规范化后的 SSE payload 字符串（不含 "data: " 前缀）。"""
+        """产出规范化后的 SSE payload 字符串（不含 "data: " 前缀）。
+
+        流内若出现结构化凭证失效信封（如 ``{"error":{"code":12153}}``），
+        立即锁定该账号并按既有 SSE 错误帧语义透出，不再继续转发同一凭证。
+        """
         state = self.app_state
         cn = not self.prepared.account.is_global()
         valid = 0
@@ -482,6 +647,18 @@ class StreamSession:
                         yield payload
                         continue
                     if isinstance(obj, dict):
+                        code = auth_envelope_code(obj)
+                        if code:
+                            lock_account(
+                                state,
+                                self.prepared.uid,
+                                code,
+                                generation=self.prepared.generation,
+                                cred=self.prepared.cred,
+                            )
+                            yield '{"error":{"message":"account_reauth_required","type":"upstream_error"}}'
+                            valid += 1  # 已产出明确错误帧，不再补「空流」提示
+                            break
                         usage = obj.get("usage")
                         if isinstance(usage, dict):
                             self.stat.usage = usage

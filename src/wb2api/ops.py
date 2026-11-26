@@ -22,10 +22,26 @@ from typing import Any
 
 from .app_state import AppState
 from .auth_store import parse as parse_auth, valid_uid
-from .models import Account, AccountStatus, LoginSession, TaskItem, TaskView, iso, now_iso
-from .pricing import Cost, ModelPrice, Usage
+from .chat_service import auth_error_code, lock_account
+from .refresh import get_coordinator
+from .models import (
+    REAUTH_REQUIRED_REASON,
+    Account,
+    AccountStatus,
+    LoginSession,
+    ReauthRequiredError,
+    TaskItem,
+    TaskView,
+    iso,
+    now_iso,
+)
+from .pricing import ModelPrice, Usage
 from .tasks import Task
-from .upstream import CheckinResult, Credits, TravelResult, UpstreamError, supports_checkin
+from .upstream import (
+    Credits,
+    is_auth_error,
+    supports_checkin,
+)
 
 logger = logging.getLogger("wb2api.ops")
 
@@ -141,6 +157,16 @@ class Service:
         if not self.state.cfg.console.dangerous_ops:
             raise DangerousDisabledError()
 
+    def ensure_usable(self, uid: str) -> None:
+        """单账号操作前置校验：凭证失效锁定期间拒绝，避免无意义的上游调用。
+
+        与只读校验区分：这里返回 ``account_reauth_required``（HTTP 409），
+        提示控制台引导用户重新授权，而不是把账号当作普通禁用。
+        """
+        locked, _code, _at = self.state.pool.auth_lock(uid)
+        if locked:
+            raise ReauthRequiredError(uid)
+
     # ------------------------------------------------------------------
     # 积分缓存辅助
     # ------------------------------------------------------------------
@@ -162,6 +188,7 @@ class Service:
         expired = 0
         expiring = 0
         in_flight = 0
+        reauth_required = 0
         warnings: list[str] = []
 
         credits_total: dict[str, Any] = {
@@ -175,6 +202,8 @@ class Service:
 
         for a in accounts:
             in_flight += int(a.get("in_flight", 0))
+            if a.get("reauth_required"):
+                reauth_required += 1
             if a.get("expired"):
                 expired += 1
             elif a.get("needs_refresh"):
@@ -218,6 +247,7 @@ class Service:
             "healthy": healthy,
             "cooling": cooling,
             "disabled": disabled,
+            "reauth_required": reauth_required,
             "in_flight_full": in_flight_full,
             "in_flight": in_flight,
             "sticky_sessions": self.state.sticky.count(),
@@ -260,6 +290,9 @@ class Service:
                 "cool_remaining_sec": 0,
                 "disabled": False,
                 "reason": "",
+                "reauth_required": False,
+                "auth_error_code": "",
+                "auth_error_at": "",
                 "in_flight": 0,
                 "breaker_fails": 0,
                 "breaker_until": "",
@@ -297,6 +330,9 @@ class Service:
             v["cool_remaining_sec"] = ga.cool_remaining_sec
             v["disabled"] = ga.disabled
             v["reason"] = ga.reason
+            v["reauth_required"] = ga.reauth_required
+            v["auth_error_code"] = ga.auth_error_code
+            v["auth_error_at"] = ga.auth_error_at
             v["in_flight"] = ga.in_flight
             v["breaker_fails"] = ga.breaker_fails
             v["breaker_until"] = ga.breaker_until
@@ -309,7 +345,13 @@ class Service:
             if not v.get("nickname") and ga.nickname:
                 v["nickname"] = ga.nickname
 
-            if ga.disabled:
+            if ga.reauth_required:
+                # 凭证失效优先于普通 disabled 展示：控制台据此给出「重新授权」入口。
+                v["status"] = "reauth_required"
+                v["disabled"] = True
+                if not v.get("reason"):
+                    v["reason"] = REAUTH_REQUIRED_REASON
+            elif ga.disabled:
                 v["status"] = "disabled"
             elif ga.cooling:
                 v["status"] = "cooling"
@@ -337,11 +379,92 @@ class Service:
     # 单账号操作
     # ------------------------------------------------------------------
 
-    async def _refresh_account(self, account: Account) -> None:
-        """刷新 token 并原子落盘、热加入内存池。"""
-        await self.state.upstream.refresh_token(account)
-        self.state.store.save(account)
-        self.state.pool.add(account)
+    def _cred_snapshot(
+        self,
+        uid: str,
+        cred: tuple[str, str] | None = None,
+    ) -> tuple[int | None, tuple[str, str] | None]:
+        """请求派发前的凭证快照：用于丢弃过期（旧凭证）的失效结果。
+
+        调用方必须在 ``await`` **之前**取快照，并传入实际发出的 token；
+        否则新授权完成后到来的旧失败结果会被误判为当前凭证失效。
+        世代为 ``None`` 表示池内没有该账号（仅按 token 比较）。
+        """
+        gen = self.state.pool.credential_generation(uid)
+        generation = gen if gen > 0 else None
+        if cred is None:
+            _gen, at, rt = self.state.pool.peek_credential_snapshot(uid)
+            cred = (at, rt) if (at or rt) else None
+        return generation, cred
+
+    def _account_snapshot(self, account: Account) -> tuple[int | None, tuple[str, str] | None]:
+        """以账号对象上实际将被发送的凭证取快照（await 前调用）。"""
+        return self._cred_snapshot(account.uid, (account.access_token, account.refresh_token))
+
+    def _note_upstream_error(
+        self,
+        uid: str,
+        err: BaseException,
+        snapshot: tuple[int | None, tuple[str, str] | None],
+    ) -> bool:
+        """上游调用失败时登记状态：凭证失效即锁定，返回是否由本次确认锁定。"""
+        if not is_auth_error(err):
+            return False
+        generation, cred = snapshot
+        return lock_account(
+            self.state,
+            uid,
+            auth_error_code(err),  # type: ignore[arg-type]
+            generation=generation,
+            cred=cred,
+        )
+
+    def _abort_on_auth_error(
+        self,
+        uid: str,
+        err: BaseException,
+        snapshot: tuple[int | None, tuple[str, str] | None],
+        out: dict[str, Any],
+    ) -> bool:
+        """上游凭证失效时终止本账号的后续调用；返回是否应终止。
+
+        两种情形都终止：
+        * 本次结果确认当前凭证失效 → 锁定并提示重新授权；
+        * 结果来自已被新授权替换的旧凭证 → 不锁定，但也绝不用旧凭证继续跑
+          （提示「凭证已更新，请重试」）。
+        """
+        if not is_auth_error(err):
+            return False
+        locked = self._note_upstream_error(uid, err, snapshot)
+        if locked:
+            out["reauth_required"] = True
+            out["upstream_error"] = REAUTH_REQUIRED_REASON
+        else:
+            out["upstream_error"] = "账号凭证已更新，请重试"
+        return True
+
+    async def _refresh_account(self, account: Account) -> Account:
+        """刷新 token 并原子落盘、热加入内存池；返回**可立即使用**的当前凭证。
+
+        统一走进程级 ``RefreshCoordinator``：同 UID 单飞、克隆刷新、世代护栏、
+        冷却中立。刷新被拒会锁定账号（重新授权）；落盘/网络失败原样上抛
+        （调用方据此报告失败，且不会留下半更新的池内凭证）。
+        """
+        coordinator = get_coordinator(self.state)
+        fresh = await coordinator.refresh(
+            uid=account.uid,
+            pool=self.state.pool,
+            upstream=self.state.upstream,
+            store=self.state.store,
+            force=True,
+        )
+        if fresh is None:
+            # 账号已不可用（已锁定 / 文件被删 / 结果过期）。
+            locked, _code, _at = self.state.pool.auth_lock(account.uid)
+            if locked:
+                raise ReauthRequiredError(account.uid)
+            raise LookupError(f"账号 {short_uid(account.uid)} 凭证不可用，请重新授权或稍后重试")
+        return fresh
 
     async def profile(self, uid: str, silent: bool = False) -> dict[str, Any]:
         """返回单账号详情；silent=True 时仅返回合并视图，不调用上游。"""
@@ -354,6 +477,15 @@ class Service:
         if silent:
             return out
 
+        # 凭证已失效：不发起任何上游请求（避免继续使用被拒凭证）。
+        locked, code, _at = self.state.pool.auth_lock(uid)
+        if locked:
+            out["reauth_required"] = True
+            out["upstream_error"] = REAUTH_REQUIRED_REASON
+            if code:
+                out["auth_error_code"] = code
+            return out
+
         try:
             acct = self.state.store.get(uid)
         except Exception as e:
@@ -362,11 +494,12 @@ class Service:
 
         if acct.needs_refresh(600):
             try:
-                await self._refresh_account(acct)
+                acct = await self._refresh_account(acct)
             except Exception as e:
-                out["upstream_error"] = f"刷新 token 失败: {e}"
+                out["upstream_error"] = self._safe_error(uid, e, "刷新 token 失败")
                 return out
 
+        snap = self._account_snapshot(acct)
         try:
             c = await self.state.upstream.user_resource(acct)
             self._set_credit_cache(uid, c)
@@ -378,15 +511,22 @@ class Service:
                 "packages": c.packages,
             }
         except Exception as e:
+            # 凭证失效（含旧凭证的迟到结果）时立即停止后续同账号调用。
+            if self._abort_on_auth_error(uid, e, snap, out):
+                return out
             out["credits_error"] = str(e)
 
         if supports_checkin(acct):
+            snap = self._account_snapshot(acct)
             try:
                 b = await self.state.upstream.buddy_info(acct)
                 out["buddy"] = {"id": b.id, "name": b.name} if b else None
             except Exception as e:
+                if self._abort_on_auth_error(uid, e, snap, out):
+                    return out
                 out["buddy_error"] = str(e)
 
+            snap = self._account_snapshot(acct)
             try:
                 ts = await self.state.upstream.travel_status(acct)
                 out["travel"] = {
@@ -396,6 +536,8 @@ class Service:
                     "reward_credit": ts.reward_credit,
                 }
             except Exception as e:
+                if self._abort_on_auth_error(uid, e, snap, out):
+                    return out
                 out["travel_error"] = str(e)
         else:
             # 国际版无成长中心接口：不发起请求，明确标注不支持。
@@ -404,9 +546,20 @@ class Service:
 
         return out
 
+    @staticmethod
+    def _safe_error(uid: str, err: BaseException, prefix: str) -> str:
+        """把上游异常转成可对外的短消息（凭证失效用统一人话，绝不回传原文）。"""
+        if is_auth_error(err):
+            return REAUTH_REQUIRED_REASON
+        text = str(err).strip()
+        if not prefix:
+            return text or "操作失败"
+        return f"{prefix}: {text}" if text else prefix
+
     async def checkin(self, uid: str) -> dict[str, Any]:
         """单账号签到：必要时先刷新 token，签到后同步刷新余额。"""
         self.ensure_writable()
+        self.ensure_usable(uid)
         acct = self.state.store.get(uid)
         res: dict[str, Any] = {"uid": uid, "action": "checkin", "ok": True, "message": ""}
 
@@ -421,17 +574,27 @@ class Service:
 
         if acct.needs_refresh(600):
             try:
-                await self._refresh_account(acct)
+                acct = await self._refresh_account(acct)
             except Exception as e:
-                return {"uid": uid, "action": "checkin", "ok": False, "message": f"刷新 token 失败: {e}"}
+                return {"uid": uid, "action": "checkin", "ok": False, "message": self._safe_error(uid, e, "刷新 token 失败")}
 
+        snap = self._account_snapshot(acct)
         try:
             cr = await self.state.upstream.daily_checkin(acct)
             res["message"] = "今日已签到" if cr.already else (cr.message or "签到成功")
         except Exception as e:
+            if self._note_upstream_error(uid, e, snap):
+                return {
+                    "uid": uid,
+                    "action": "checkin",
+                    "ok": False,
+                    "code": "account_reauth_required",
+                    "message": REAUTH_REQUIRED_REASON,
+                }
             res["ok"] = False
             res["message"] = f"签到失败: {e}"
 
+        snap = self._account_snapshot(acct)
         try:
             c = await self.state.upstream.user_resource(acct)
             self._set_credit_cache(uid, c)
@@ -444,21 +607,31 @@ class Service:
                     "packages": c.packages,
                 }
             }
-        except Exception:
-            pass
+        except Exception as e:
+            if self._note_upstream_error(uid, e, snap):
+                res["ok"] = False
+                res["code"] = "account_reauth_required"
+                res["message"] = REAUTH_REQUIRED_REASON
 
         return res
 
     async def refresh(self, uid: str) -> dict[str, Any]:
         """刷新单账号 token 并落盘与热应用。"""
         self.ensure_writable()
+        self.ensure_usable(uid)
         acct = self.state.store.get(uid)
         before = acct.expires_at
 
         try:
-            await self._refresh_account(acct)
+            acct = await self._refresh_account(acct)
         except Exception as e:
-            return {"uid": uid, "action": "refresh", "ok": False, "message": str(e)}
+            return {
+                "uid": uid,
+                "action": "refresh",
+                "ok": False,
+                "message": self._safe_error(uid, e, ""),
+                **({"code": "account_reauth_required"} if is_auth_error(e) else {}),
+            }
 
         dt_str = datetime.fromtimestamp(acct.expires_at, tz=timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
         return {
@@ -476,6 +649,7 @@ class Service:
     async def travel(self, uid: str) -> dict[str, Any]:
         """推进单账号猫猫旅行一趟。"""
         self.ensure_writable()
+        self.ensure_usable(uid)
         acct = self.state.store.get(uid)
         # 国际版无成长中心接口：直接返回提示，不发请求。
         if not supports_checkin(acct):
@@ -487,13 +661,22 @@ class Service:
             }
         if acct.needs_refresh(600):
             try:
-                await self._refresh_account(acct)
+                acct = await self._refresh_account(acct)
             except Exception as e:
-                return {"uid": uid, "action": "travel", "ok": False, "message": f"刷新 token 失败: {e}"}
+                return {"uid": uid, "action": "travel", "ok": False, "message": self._safe_error(uid, e, "刷新 token 失败")}
 
+        snap = self._account_snapshot(acct)
         try:
             tr = await self.state.upstream.travel_once(acct)
         except Exception as e:
+            if self._note_upstream_error(uid, e, snap):
+                return {
+                    "uid": uid,
+                    "action": "travel",
+                    "ok": False,
+                    "code": "account_reauth_required",
+                    "message": REAUTH_REQUIRED_REASON,
+                }
             return {"uid": uid, "action": "travel", "ok": False, "message": str(e)}
 
         ok = tr.action != "error"
@@ -508,11 +691,17 @@ class Service:
 
     async def credits_for(self, uid: str) -> dict[str, Any]:
         """查询单账号积分并更新缓存。"""
+        self.ensure_usable(uid)
         acct = self.state.store.get(uid)
         if acct.needs_refresh(600):
-            await self._refresh_account(acct)
+            acct = await self._refresh_account(acct)
 
-        c = await self.state.upstream.user_resource(acct)
+        snap = self._account_snapshot(acct)
+        try:
+            c = await self.state.upstream.user_resource(acct)
+        except BaseException as e:
+            self._note_upstream_error(uid, e, snap)
+            raise
         self._set_credit_cache(uid, c)
         self.state.pool.reenable_if_credits(uid, c.remain)
         return {
@@ -674,10 +863,36 @@ class Service:
                 uid_str = str(uid).strip()
                 if not uid_str:
                     continue
-                out.append(self.state.store.get(uid_str))
+                try:
+                    out.append(self.state.store.get(uid_str))
+                except FileNotFoundError:
+                    # 请求里点名了不存在/已删除的账号：跳过，不让整批任务失败。
+                    logger.info("批量任务跳过不存在的账号 %s", uid_str)
             return out
         accounts, _ = self.state.store.list()
         return accounts
+
+    @staticmethod
+    def _skipped_item(uid: str, nickname: str, action: str) -> TaskItem:
+        """批量任务中「凭证失效已锁定」的逐项跳过结果。"""
+        item = TaskItem(
+            uid=uid,
+            nickname=nickname,
+            action=action,
+            ok=False,
+            message="跳过：账号需要重新授权",
+            started_at=now_iso(),
+            ended_at=now_iso(),
+        )
+        return item
+
+    def _current_account(self, uid: str) -> Account | None:
+        """取执行时刻的最新凭证（排队任务不能用入队时的旧对象）。"""
+        try:
+            return self.state.store.get(uid)
+        except FileNotFoundError:
+            logger.info("批量任务跳过已删除的账号 %s", uid)
+            return None
 
     def batch_checkin(self, uids: list[str] | None = None) -> dict[str, Any]:
         """批量签到异步任务。"""
@@ -686,15 +901,23 @@ class Service:
         title = f"批量签到（{len(targets)} 个账号）"
 
         async def runner(task: Task) -> None:
-            for i, a in enumerate(targets):
+            for i, queued in enumerate(targets):
                 if i > 0:
                     await asyncio.sleep(CHECKIN_ACCOUNT_DELAY)
                 start_iso = now_iso()
                 ok = True
                 msg = ""
+                # 排队期间账号可能被锁定 / 重新授权 / 删除：每次执行前取当前凭证。
+                acct = self._current_account(queued.uid)
+                if acct is None or self.state.pool.auth_lock(acct.uid)[0]:
+                    item = self._skipped_item(queued.uid, queued.nickname, "checkin").to_dict()
+                    item.update({"skipped": True, "code": "account_reauth_required"})
+                    task.add_item(item)
+                    continue
+                a = acct
                 if a.needs_refresh(600):
                     try:
-                        await self._refresh_account(a)
+                        a = await self._refresh_account(a)
                     except Exception as e:
                         task.add_item(
                             TaskItem(
@@ -702,27 +925,34 @@ class Service:
                                 nickname=a.nickname,
                                 action="checkin",
                                 ok=False,
-                                message=f"刷新 token 失败: {e}",
+                                message=self._safe_error(a.uid, e, "刷新 token 失败"),
                                 started_at=start_iso,
                                 ended_at=now_iso(),
                             )
                         )
                         continue
 
+                snap = self._account_snapshot(a)
                 try:
                     cr = await self.state.upstream.daily_checkin(a)
                     msg = "今日已签到" if cr.already else (cr.message or "签到成功")
                 except Exception as e:
                     ok = False
+                    if self._note_upstream_error(a.uid, e, snap):
+                        item = self._skipped_item(a.uid, a.nickname, "checkin").to_dict()
+                        item.update({"skipped": True, "code": "account_reauth_required"})
+                        task.add_item(item)
+                        continue
                     msg = str(e)
 
+                snap = self._account_snapshot(a)
                 try:
                     c = await self.state.upstream.user_resource(a)
                     self._set_credit_cache(a.uid, c)
                     self.state.pool.reenable_if_credits(a.uid, c.remain)
                     msg += f"｜余额 {c.remain}"
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._note_upstream_error(a.uid, e, snap)
 
                 task.add_item(
                     TaskItem(
@@ -745,20 +975,27 @@ class Service:
         title = f"批量刷新 Token（{len(targets)} 个账号）"
 
         async def runner(task: Task) -> None:
-            for i, a in enumerate(targets):
+            for i, queued in enumerate(targets):
                 if i > 0:
                     await asyncio.sleep(CHECKIN_ACCOUNT_DELAY)
                 start_iso = now_iso()
                 ok = True
+                acct = self._current_account(queued.uid)
+                if acct is None or self.state.pool.auth_lock(acct.uid)[0]:
+                    item = self._skipped_item(queued.uid, queued.nickname, "refresh").to_dict()
+                    item.update({"skipped": True, "code": "account_reauth_required"})
+                    task.add_item(item)
+                    continue
+                a = acct
                 try:
-                    await self._refresh_account(a)
+                    a = await self._refresh_account(a)
                     dt_str = datetime.fromtimestamp(a.expires_at, tz=timezone(timedelta(hours=8))).strftime(
                         "%Y-%m-%d %H:%M:%S"
                     )
                     msg = f"有效期至 {dt_str}"
                 except Exception as e:
                     ok = False
-                    msg = str(e)
+                    msg = self._safe_error(a.uid, e, "")
 
                 task.add_item(
                     TaskItem(
@@ -781,13 +1018,20 @@ class Service:
         title = f"批量猫猫旅行（{len(targets)} 个账号）"
 
         async def runner(task: Task) -> None:
-            for i, a in enumerate(targets):
+            for i, queued in enumerate(targets):
                 if i > 0:
                     await asyncio.sleep(TRAVEL_ACCOUNT_DELAY)
                 start_iso = now_iso()
+                acct = self._current_account(queued.uid)
+                if acct is None or self.state.pool.auth_lock(acct.uid)[0]:
+                    item = self._skipped_item(queued.uid, queued.nickname, "travel").to_dict()
+                    item.update({"skipped": True, "code": "account_reauth_required"})
+                    task.add_item(item)
+                    continue
+                a = acct
                 if a.needs_refresh(600):
                     try:
-                        await self._refresh_account(a)
+                        a = await self._refresh_account(a)
                     except Exception as e:
                         task.add_item(
                             TaskItem(
@@ -795,13 +1039,14 @@ class Service:
                                 nickname=a.nickname,
                                 action="travel",
                                 ok=False,
-                                message=f"刷新 token 失败: {e}",
+                                message=self._safe_error(a.uid, e, "刷新 token 失败"),
                                 started_at=start_iso,
                                 ended_at=now_iso(),
                             )
                         )
                         continue
 
+                snap = self._account_snapshot(a)
                 try:
                     tr = await self.state.upstream.travel_once(a)
                     task.add_item(
@@ -817,6 +1062,11 @@ class Service:
                         )
                     )
                 except Exception as e:
+                    if self._note_upstream_error(a.uid, e, snap):
+                        item = self._skipped_item(a.uid, a.nickname, "travel").to_dict()
+                        item.update({"skipped": True, "code": "account_reauth_required"})
+                        task.add_item(item)
+                        continue
                     task.add_item(
                         TaskItem(
                             uid=a.uid,
@@ -837,13 +1087,20 @@ class Service:
         title = f"批量查询积分（{len(targets)} 个账号）"
 
         async def runner(task: Task) -> None:
-            for i, a in enumerate(targets):
+            for i, queued in enumerate(targets):
                 if i > 0:
                     await asyncio.sleep(CHECKIN_ACCOUNT_DELAY)
                 start_iso = now_iso()
+                acct = self._current_account(queued.uid)
+                if acct is None or self.state.pool.auth_lock(acct.uid)[0]:
+                    item = self._skipped_item(queued.uid, queued.nickname, "credits").to_dict()
+                    item.update({"skipped": True, "code": "account_reauth_required"})
+                    task.add_item(item)
+                    continue
+                a = acct
                 if a.needs_refresh(600):
                     try:
-                        await self._refresh_account(a)
+                        a = await self._refresh_account(a)
                     except Exception as e:
                         task.add_item(
                             TaskItem(
@@ -851,13 +1108,14 @@ class Service:
                                 nickname=a.nickname,
                                 action="credits",
                                 ok=False,
-                                message=f"刷新 token 失败: {e}",
+                                message=self._safe_error(a.uid, e, "刷新 token 失败"),
                                 started_at=start_iso,
                                 ended_at=now_iso(),
                             )
                         )
                         continue
 
+                snap = self._account_snapshot(a)
                 try:
                     c = await self.state.upstream.user_resource(a)
                     self._set_credit_cache(a.uid, c)
@@ -875,6 +1133,11 @@ class Service:
                         )
                     )
                 except Exception as e:
+                    if self._note_upstream_error(a.uid, e, snap):
+                        item = self._skipped_item(a.uid, a.nickname, "credits").to_dict()
+                        item.update({"skipped": True, "code": "account_reauth_required"})
+                        task.add_item(item)
+                        continue
                     task.add_item(
                         TaskItem(
                             uid=a.uid,
@@ -971,8 +1234,29 @@ class Service:
         self.ensure_writable()
         return await self.state.logins.start(region)
 
+    async def start_reauth(self, uid: str) -> LoginSession:
+        """为既有账号发起「重新授权」（不新建账号、不改文件名）。
+
+        - 账号必须仍有本地凭证（否则无从知道原文件路径与别名）；
+        - 区域固定沿用原账号所在区域，避免把国际区凭证写进国内账号；
+        - 返回标准 LoginSession 并带 ``target_uid``，供前端把会话绑回该账号。
+        """
+        self.ensure_writable()
+        uid = (uid or "").strip()
+        try:
+            current = self.state.store.get(uid)
+        except FileNotFoundError as e:
+            raise FileNotFoundError(f"账号不存在或没有本地凭证: {uid}") from e
+
+        region = "global" if current.is_global() else "cn"
+        return await self.state.logins.start(region, target_uid=uid)
+
     async def poll_login(self, id: str) -> LoginSession:
-        """轮询登录状态：成功后自动落盘并热加入账号池。"""
+        """轮询登录状态：成功后落盘并热加入账号池。
+
+        重新授权会话（``target_uid`` 非空）必须通过身份校验（UID 相同、区域一致、
+        原文件仍存在）才提交；任何一步失败都只返回 error 且绝不覆盖现有凭证。
+        """
         sess = await self.state.logins.poll(id)
         if sess.status != "success":
             return sess
@@ -981,14 +1265,80 @@ class Service:
         if acct is None:
             return sess
 
+        # 写入磁盘属写操作：只读模式在**提交时**再校验一次（可能在授权期间被打开）。
+        if self.state.cfg.console.read_only:
+            return self._fail_login(id, "服务端已开启只读模式，凭证未保存")
+
+        if sess.target_uid:
+            return self._commit_reauth(id, sess.target_uid, sess.region, acct)
+        return self._commit_new_login(id, acct)
+
+    def _fail_login(self, id: str, message: str) -> LoginSession:
+        """把一个已成功换票的会话翻转为失败（不写盘、不带上游原文）。
+
+        ``fail()`` 本身会把 ``saved`` 置 False 并清空 file，因此无需先 mark_saved。
+        """
+        self.state.logins.fail(id, message)
+        return self.state.logins.get(id)
+
+    def _commit_new_login(self, id: str, acct: Account) -> LoginSession:
+        """全新账号登录：常规落盘并热加载。
+
+        若授权返回的 UID 已是既有账号，**不能**走这条全新路径：那会写到
+        ``workbuddy-<uid>.json``、丢掉原文件里的别名并复制出第二份凭证文件。
+        此时复用重新授权的身份/区域校验与「保留原文件+最新别名」逻辑。
+        """
+        try:
+            existing = self.state.store.get(acct.uid)
+        except FileNotFoundError:
+            existing = None
+
+        if existing is not None:
+            logger.info("普通登录返回既有账号 uid=%s，改走重新授权提交路径", acct.uid)
+            region = "global" if existing.is_global() else "cn"
+            return self._commit_reauth(id, acct.uid, region, acct)
+
         file_name = f"workbuddy-{acct.uid}.json"
         try:
             self.state.store.save(acct)
-            self.state.pool.add(acct)
-            self.state.logins.mark_saved(id, file_name, "凭证已保存并热加载到账号池，无需重启")
-        except Exception as e:
-            self.state.logins.mark_saved(id, "", f"凭证保存失败: {e}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("登录凭证保存失败 uid=%s: %s", acct.uid, e)
+            return self._fail_login(id, "凭证保存失败，请检查服务端写入权限后重试")
+        self.state.pool.install_credential(acct)
+        self.state.logins.mark_saved(id, file_name, "凭证已保存并热加载到账号池，无需重启")
+        return self.state.logins.get(id)
 
+    def _commit_reauth(self, id: str, uid: str, region: str, acct: Account) -> LoginSession:
+        """重新授权提交：同 UID/同区域、保留原文件与最新别名，成功后解锁。"""
+        if acct.uid != uid:
+            logger.warning("重新授权身份不匹配 uid=%s 授权返回=%s", uid, acct.uid)
+            return self._fail_login(id, "重新授权的账号与目标账号不一致，凭证未保存")
+
+        want_global = region == "global"
+        if acct.is_global() != want_global:
+            logger.warning("重新授权区域不匹配 uid=%s region=%s", uid, region)
+            return self._fail_login(id, "重新授权的账号区域与目标账号不一致，凭证未保存")
+
+        try:
+            current = self.state.store.get(uid)
+        except FileNotFoundError:
+            # 授权期间账号被删除：绝不重建文件。
+            logger.warning("重新授权目标已被删除 uid=%s", uid)
+            return self._fail_login(id, "目标账号已被删除，凭证未保存")
+
+        acct.alias = current.alias  # 最新别名以磁盘为准（授权期间可能被编辑）
+        acct.file_path = current.file_path or self.state.store.path_by_uid(uid) or ""
+        file_name = Path(acct.file_path).name if acct.file_path else f"workbuddy-{uid}.json"
+
+        try:
+            self.state.store.save(acct)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("重新授权凭证保存失败 uid=%s: %s", uid, e)
+            return self._fail_login(id, "凭证保存失败，请检查服务端写入权限后重试")
+
+        # 落盘成功后才更新内存与锁定状态；install_credential 推进凭证世代并落盘 pool state。
+        self.state.pool.install_credential(acct)
+        self.state.logins.mark_saved(id, file_name, "凭证已更新并热加载到账号池，无需重启")
         return self.state.logins.get(id)
 
     def login_status(self, id: str) -> LoginSession:

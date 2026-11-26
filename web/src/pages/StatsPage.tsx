@@ -6,6 +6,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from '../api'
 import type { ModelCost, ModelStat, ModelPrice, SessionInfo, StatsResponse } from '../types'
 import { Alert, Empty, fmtDuration, fmtISO, fmtNum, Modal, Spinner } from '../ui'
+import { useNotify } from '../notify'
+import { useSessionGate } from '../session'
 import TrendChart, { type TrendMetric } from './TrendChart'
 
 /** 数值格式化：大数用千分位，小数保留位数。 */
@@ -42,7 +44,8 @@ export default function StatsPage({ session }: { session: SessionInfo }) {
   const [resp, setResp] = useState<StatsResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const notify = useNotify()
+  const gate = useSessionGate()
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [sortKey, setSortKey] = useState<keyof ModelStat>('requests')
   const [resetting, setResetting] = useState(false)
@@ -95,20 +98,21 @@ export default function StatsPage({ session }: { session: SessionInfo }) {
   useEffect(() => {
     if (!autoRefresh) return
     const timer = window.setInterval(() => {
-      void load(true)
+      if (!gate.suspended) void load(true)
     }, 10_000)
     return () => clearInterval(timer)
-  }, [autoRefresh, load])
+  }, [autoRefresh, load, gate.suspended])
 
   const doReset = async () => {
     setResetting(true)
-    setNotice(null)
     try {
       const r = await api.resetStats()
-      setNotice(r.message || '统计已重置')
+      notify.ok(r.message || '统计已重置', { key: 'stats-reset' })
       await load(true)
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '重置失败')
+      const msg = err instanceof ApiError ? err.message : '重置失败'
+      setError(msg)
+      notify.error(msg, { key: 'stats-reset' })
     } finally {
       setResetting(false)
     }
@@ -177,11 +181,6 @@ export default function StatsPage({ session }: { session: SessionInfo }) {
         </div>
       </div>
 
-      {notice && (
-        <Alert kind="ok" onClose={() => setNotice(null)}>
-          {notice}
-        </Alert>
-      )}
       {error && (
         <Alert kind="error" onClose={() => setError(null)}>
           {error}
@@ -612,7 +611,7 @@ export default function StatsPage({ session }: { session: SessionInfo }) {
           onClose={() => setEditingModel(null)}
           onSaved={async (msg) => {
             setEditingModel(null)
-            setNotice(msg)
+            notify.ok(msg, { key: 'pricing' })
             await load(true)
           }}
         />

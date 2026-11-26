@@ -21,6 +21,7 @@
 | 🔑 **网页 OAuth 登录** | 支持国内版(`cn`)/国际版(`global`)，浏览器完成授权，**成功后自动落盘并热加载到账号池** |
 | 🔄 **多账号池** | 三因子加权随机选号（积分 ×10 + 闲置补偿 + 成功率 ×3），Top-5 候选 + 防惊群 |
 | 🛡️ **熔断与冷却** | 429 软冷却指数退避、404 固定 60s、402 硬冷却至次日 04:00、连续失败熔断、在途租约 |
+| 🔐 **账号重新授权** | 确认为凭证失效后停止使用该账号；重新授权同一账号可保留别名和历史统计，无需删号或重启 |
 | 🧲 **会话粘性** | 同一会话绑定同一账号，TTL 滚动续期，失败自动解绑 |
 | ⏰ **定时任务** | 每日签到（09/21）+ 余额解冻 + 猫猫旅行；22:00 token 保活 |
 | ⚡ **流式 + 非流式** | 上游 SSE 逐帧规范化透传；非流式本地聚合 |
@@ -99,6 +100,14 @@ docker compose up -d --build
 > 若在外部（如另一台机器 / 手工）往 `auths/` 目录放入或删除凭证文件，
 > 运行中的服务不会自动感知；到「账号管理」页点一次「**🔄 从磁盘同步**」即可热同步
 > （等价于 `POST /api/accounts/sync`），**无需重启**。
+
+### 恢复失效账号
+
+上游确认凭证或会话失效后，账号管理会显示「待重新授权」并停止用该账号发起新的上游请求。普通限流、余额不足、单模型无权限不属于授权失效；控制台登录过期、调用方 API Key 错误也不会停用上游账号。
+
+在账号行点「重新授权」，按提示登录**同一个上游账号**。凭证保存成功后解除授权停用，原 UID、别名和历史统计不变；已有的额度冷却仍遵循原规则。授权了其他账号、取消或失败时，不会因此覆盖原凭证或解除停用。
+
+普通聊天请求仍可使用其他符合条件的账号。若通过 `/v1/a/{uid}/chat/completions` 指定了待重新授权的账号，网关返回 `503`，错误码为 `account_reauth_required`，不会替换成另一个账号。
 
 ---
 
@@ -193,6 +202,7 @@ docker compose up -d --build
 
 `/api/session` · `/api/login` · `/api/logout` · `/api/password` · `/api/overview` · `/api/accounts` ·
 `/api/accounts/{uid}` · `/api/accounts/import` · `/api/accounts/sync` · `/api/accounts/{uid}/{checkin|refresh|travel|credits}` ·
+`POST /api/accounts/{uid}/reauth` ·
 `/api/tasks/{checkin|refresh|travel|credits}` · `/api/tasks` · `/api/tasks/{id}` ·
 `/api/login/start` · `/api/login/{id}` · `/api/login/{id}/poll` · `/api/login/{id}/cancel` ·
 `/api/models` · `/api/stats` · `/api/stats/reset` · `/api/pricing` · `/api/chat` · `/api/chat/stream` ·
@@ -279,6 +289,8 @@ uv run wb2api
 # 前端开发（热更新，/api 代理到 7863）
 cd web && npm run dev
 ```
+
+账号恢复的后端回归使用模拟上游：`uv run pytest -q tests/test_account_reauth.py`。浏览器回归使用模拟控制台接口；本机已有 Python Playwright 和 Chromium 时，可构建前端后通过 `npm run preview -- --host 127.0.0.1 --port 4179` 启动预览，再在仓库根目录运行 `python tests/browser_account_recovery.py`。两项测试均不需要真实账号。
 
 ---
 

@@ -31,6 +31,11 @@ from .payload import PromptGuard, prepare_body
 
 logger = logging.getLogger("wb2api.upstream")
 
+# 凭证派发守卫所需的账号池钩子（由 AppState 注入，避免 upstream 反向依赖 pool）。
+# 只对「已绑定账号」的子请求生效；匿名 OAuth / 身份校验（仅 access token）不套用。
+PoolGuard = Any
+
+
 # ---------------------------------------------------------------------------
 # 上游基址与常量
 # ---------------------------------------------------------------------------
@@ -74,6 +79,9 @@ class ErrKind(str, Enum):
     # 与普通 client 错误区分开：它由请求指纹（User-Agent / Origin 等）触发，
     # 不是账号问题，也不应触发路径回退或换号。
     fingerprint = "fingerprint"
+    # auth：上游明确判定「该账号凭证不可用」（普通 401、明确的 403 凭证过期）。
+    # 与 client（请求本身有问题）区分：只有它会锁定账号并要求重新授权。
+    auth = "auth"
 
 
 class UpstreamError(Exception):
@@ -91,6 +99,18 @@ class UpstreamError(Exception):
         self.msg = msg
         self.code = code
         super().__init__(f"upstream {self.kind.value} (http {self.status}): {self.msg}")
+
+
+class CredentialSuperseded(UpstreamError):
+    """账号在子请求派发前已被锁定或换发新凭证：必须立刻停止本次链路。
+
+    继承 ``UpstreamError`` 以便现有 ``except UpstreamError`` 全覆盖；分类保持
+    ``client``，绝不触发换号/冷却/锁定（这不是上游返回的错误）。
+    """
+
+    def __init__(self, uid: str, reason: str = "credential superseded") -> None:
+        super().__init__(ErrKind.client, msg=reason)
+        self.uid = uid
 
 
 HARD_MARKERS = [
@@ -113,8 +133,15 @@ HARD_MARKERS = [
 
 SESSION_DEAD_MARKERS = [
     "Offline user session not found",
-    "12153",
 ]
+
+# 业务码 12153 的精确识别：
+# * 结构化业务字段 ``"code":12153`` / ``"code":"12153"``（任意 JSON 嵌套）；
+# * 旧版纯文本错误「以 12153 开头」（如 "12153 rate limit too many requests"）。
+# 绝不做「正文里出现 12153 子串」这种匹配：requestId / 时间戳里出现的数字
+# （如 ``{"requestId":"r-12153-907"}``）不代表凭证问题。
+_SESSION_DEAD_FIELD_RE = re.compile(r'"code"\s*:\s*"?12153"?(?![0-9])')
+_SESSION_DEAD_LEADING_RE = re.compile(r"^\s*(?:code\s*[=:]\s*)?[\"']?12153\b(?![0-9])")
 
 SOFT_RATE_MARKERS = [
     "rate limit",
@@ -135,6 +162,60 @@ BAD_PARAMS_MARKER_CODE = '"code":11101'
 FINGERPRINT_CODE = 10085
 FINGERPRINT_MARKERS = ("10085", "请求不合法")
 
+# 业务码 12153：上游会话/凭证已失效（结构化错误信封）。
+SESSION_DEAD_CODE = 12153
+
+# 403 明确指向凭证问题才算账号失效；模型无权限、通用 forbidden 一律不算。
+# 关键词必须自带「失效/无效」语义：只说 "access token" 不够
+# （"This access token has no access to the selected model" 是模型权限问题）。
+AUTH_403_MARKERS = (
+    "invalid access token",
+    "access token invalid",
+    "access token expired",
+    "access token has expired",
+    "access token is expired",
+    "access token not found",
+    "expired access token",
+    "invalid token",
+    "token expired",
+    "token has expired",
+    "token is expired",
+    "expired token",
+    "invalid credential",
+    "invalid credentials",
+    "credential expired",
+    "credentials expired",
+    "not authenticated",
+    "unauthenticated",
+    # 「authorization failed」保持删除：通用 403 也可能这样写
+    # （如 "authorization failed: selected model not permitted"），属模型权限问题。
+    "authentication failed",
+    "login required",
+    "登录已过期",
+    "登录过期",
+    "凭证过期",
+    "凭证已失效",
+    "令牌过期",
+    "令牌无效",
+    "未认证",
+    "鉴权失败",
+)
+
+
+def _looks_like_auth_403(body: str) -> bool:
+    """403 是否明确表达「凭证过期/无效」而不是模型权限或通用禁止。"""
+    lower = body.lower()
+    return any(m in lower or m in body for m in AUTH_403_MARKERS)
+
+
+def is_session_dead_text(body: str) -> bool:
+    """报告纯文本响应是否明确指向 12153 会话失效（精确匹配，非子串）。
+
+    - ``code`` 业务字段严格等于 12153（``"code":12153`` / ``"code":"12153"``）；
+    - 或响应以 12153 开头（旧版纯文本错误）。
+    """
+    return bool(_SESSION_DEAD_FIELD_RE.search(body) or _SESSION_DEAD_LEADING_RE.match(body))
+
 
 def is_fingerprint_rejected(body: str) -> bool:
     """报告响应是否指向网关客户端指纹拦截（code 10085「请求不合法」）。
@@ -143,6 +224,20 @@ def is_fingerprint_rejected(body: str) -> bool:
     指纹拦截。它必须原样暴露，不能被当成「路径不存在」而回退或换号。
     """
     return any(m in body for m in FINGERPRINT_MARKERS)
+
+
+def is_auth_error(err: BaseException) -> bool:
+    """报告异常是否属于「账号凭证确定失效」。"""
+    return isinstance(err, UpstreamError) and err.kind in (ErrKind.auth, ErrKind.session_dead)
+
+
+def auth_error_code(err: UpstreamError) -> str:
+    """把上游错误映射成稳定的、可对外的凭证失效错误码。"""
+    if err.kind == ErrKind.session_dead:
+        return "session_expired"
+    if err.status == 403:
+        return "upstream_403"
+    return "upstream_401"
 
 
 _CN_QUOTA_CODES = frozenset({14001, 14012, 14013, 14014, 14018, 14019, 14022, 14023, 14024})
@@ -154,6 +249,29 @@ def _business_code(value: Any) -> int:
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,8}", value):
         return int(value)
     return 0
+
+
+def auth_envelope_code(obj: Any) -> str:
+    """从结构化 JSON/SSE 对象里识别凭证失效（只认结构化字段，不认正文文本）。
+
+    兼容 ``{"error":{"code":12153}}``、``{"error":{"data":{"code":12153}}}``
+    与 ``{"code":12153}`` 三种信封；返回稳定错误码，非凭证错误返回空串。
+    """
+    if not isinstance(obj, dict):
+        return ""
+    error = obj.get("error")
+    if isinstance(error, dict):
+        data = error.get("data")
+        nested = _business_code(data.get("code")) if isinstance(data, dict) else 0
+        code = nested or _business_code(error.get("code"))
+        if code == SESSION_DEAD_CODE:
+            return "session_expired"
+        for part in (error.get("message"), data.get("message") if isinstance(data, dict) else ""):
+            if isinstance(part, str) and "Offline user session not found" in part:
+                return "session_expired"
+    if _business_code(obj.get("code")) == SESSION_DEAD_CODE:
+        return "session_expired"
+    return ""
 
 
 def _cn_chat_error_code(body: str) -> int:
@@ -196,6 +314,11 @@ def classify(status: int, body: str, *, cn_chat: bool = False) -> ErrKind:
         if m in body:
             return ErrKind.session_dead
 
+    # 12153 只按结构化 code 字段或「以 12153 开头」的纯文本识别；
+    # requestId 等任意位置出现该数字不算凭证问题。
+    if is_session_dead_text(body):
+        return ErrKind.session_dead
+
     # 指纹拦截优先于限流/404 兜底：它是明确的客户端问题，必须原样暴露。
     if is_fingerprint_rejected(body):
         return ErrKind.fingerprint
@@ -209,6 +332,13 @@ def classify(status: int, body: str, *, cn_chat: bool = False) -> ErrKind:
 
     if status == 404:
         return ErrKind.not_found
+
+    # 凭证失效：普通 401、以及明确表达「凭证过期/无效」的 403。
+    # 前面的配额/限流/指纹/参数判定优先，所以这些已知非凭证问题不会被误锁。
+    if status == 401:
+        return ErrKind.auth
+    if status == 403 and _looks_like_auth_403(body):
+        return ErrKind.auth
 
     if status >= 500:
         return ErrKind.server
@@ -528,6 +658,11 @@ class UpstreamClient:
         self.chat_base_global = chat_base_global
         self.billing_base_global = billing_base_global
 
+        # 账号派发守卫钩子（由 AppState 注入）。默认 None = 不校验（单元测试/裸客户端）。
+        # 期望接口（由 AccountPool 提供，鸭子类型）：
+        #   auth_lock(uid) -> (locked, code, at)
+        #   peek_credential_snapshot(uid) -> (generation, access_token, refresh_token)
+        self.pool: PoolGuard | None = None
         header_timeout = header_timeout_seconds if header_timeout_seconds > 0 else (timeout_seconds or 120)
         limits = httpx.Limits(max_keepalive_connections=50, max_connections=100, keepalive_expiry=90.0)
 
@@ -566,6 +701,39 @@ class UpstreamClient:
         if (account is not None and account.is_global()) or region.lower() == "global":
             return self.billing_base_global
         return self.billing_base_cn
+
+    # -----------------------------------------------------------------------
+    # 账号派发守卫（并发锁定/换号后不得继续用旧凭证发子请求）
+    # -----------------------------------------------------------------------
+
+    def _check_dispatch(self, account: Account) -> None:
+        """在**每次**账号绑定的子请求派发前校验：账号未被锁定且凭据未变。
+
+        只覆盖「用账号 Bearer 打上游业务接口」的路径（billing / growth / CN 模型
+        目录等）。匿名 OAuth（auth/state、auth/token）与仅用 access token 校验
+        身份的 ``/plugin/account`` 不套用本守卫。
+
+        校验失败抛 :class:`CredentialSuperseded`：调用方必须停止整条链路，
+        不能用旧 token 继续后续调用，也不应把它当成上游错误去冷却/换号。
+        """
+        pool = self.pool
+        if pool is None or not account.uid:
+            return
+        try:
+            locked, _code, _at = pool.auth_lock(account.uid)
+        except Exception:  # noqa: BLE001 - 守卫绝不因池实现差异而阻断请求
+            return
+        if locked:
+            raise CredentialSuperseded(account.uid, "account locked for reauth")
+        try:
+            _gen, access_token, refresh_token = pool.peek_credential_snapshot(account.uid)
+        except Exception:  # noqa: BLE001
+            return
+        if not access_token and not refresh_token:
+            # 池内没有该账号（例如手工构造的临时账号）：维持既有行为。
+            return
+        if access_token != account.access_token or refresh_token != account.refresh_token:
+            raise CredentialSuperseded(account.uid, "credential rotated")
 
     async def _do_json(self, request: httpx.Request) -> Any:
         """发送请求并解信封；HTTP 非 2xx 或业务 code != 0 时抛出 UpstreamError。"""
@@ -610,6 +778,9 @@ class UpstreamClient:
             kind = classify(resp.status_code, msg)
             if code == FINGERPRINT_CODE:
                 kind = ErrKind.fingerprint
+            elif code == SESSION_DEAD_CODE:
+                # 结构化 12153：凭证/会话已失效，与正文文案无关。
+                kind = ErrKind.session_dead
             elif code == 404:
                 kind = ErrKind.not_found
             if kind == ErrKind.none:
@@ -641,6 +812,8 @@ class UpstreamClient:
         candidates = billing_path_candidates(account, suffix)
         last_exc: UpstreamError | None = None
         for i, path in enumerate(candidates):
+            # 每个候选路径都要重新校验：并发锁定/换号后不得继续发下一个候选。
+            self._check_dispatch(account)
             req = self.http.build_request("POST", base + path, headers=headers, json=body)
             try:
                 return await self._do_json(req)
@@ -816,14 +989,19 @@ class UpstreamClient:
         try:
             data = await self._do_json(req)
         except UpstreamError as err:
-            if cn and err.kind == ErrKind.client and err.status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+            # 刷新被上游拒绝（401、明确凭证过期的 403）= 该账号必须重新授权。
+            # 指纹拦截(10085)不算凭证问题，保持原分类。
+            if err.kind in (ErrKind.client, ErrKind.auth) and err.status in (
+                HTTPStatus.UNAUTHORIZED,
+                HTTPStatus.FORBIDDEN,
+            ):
                 raise UpstreamError(ErrKind.session_dead, status=err.status, msg="刷新凭证无效，请重新登录", code=err.code) from err
             raise
 
         if not isinstance(data, dict) or not data.get("accessToken"):
             raise UpstreamError(
-                kind=ErrKind.client,
-                msg="refresh_failed: no accessToken in response — re-login required",
+                kind=ErrKind.session_dead,
+                msg="刷新响应缺少 accessToken，需重新登录",
             )
 
         expires_at = _token_expiry(data, cn=cn)
@@ -879,7 +1057,12 @@ class UpstreamClient:
         conversation_id: str = "",
         turn_id: str = "",
     ) -> tuple[httpx.Response | None, int, bytes]:
-        """发起聊天 SSE 请求。2xx 返回 (response, 200, b"")，非 2xx 返回 (None, status, raw_bytes)。"""
+        """发起聊天 SSE 请求。
+
+        2xx 的正常响应返回 ``(response, 200, b"")``；非 2xx，或 2xx 但返回的是
+        JSON 错误信封（例如 ``{"code":12153}``）时返回 ``(None, status, raw_bytes)``，
+        交由上层按结构化字段（而非正文文字）分类。
+        """
         url = f"{self._chat_base(account)}/v2/chat/completions"
         headers = chat_headers(account, conversation_id=conversation_id, turn_id=turn_id)
         out_body = prepare_body(
@@ -901,6 +1084,30 @@ class UpstreamClient:
             raw_bytes = await resp.aread()
             await resp.aclose()
             return None, resp.status_code, raw_bytes
+
+        # 上游有时用 HTTP 200 + application/json 返回业务错误信封；SSE 之外的
+        # JSON 响应必须整段读完再判定，不能当成流透传给客户端。
+        ctype = resp.headers.get("content-type", "").lower()
+        if "event-stream" not in ctype and ("json" in ctype or not ctype):
+            raw_bytes = await resp.aread()
+            await resp.aclose()
+            try:
+                obj = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            except ValueError:
+                obj = None
+            if isinstance(obj, dict) and (obj.get("error") is not None or _business_code(obj.get("code"))):
+                return None, resp.status_code, raw_bytes
+            # 非错误信封的 JSON：按普通响应返回（保留原有非排查路径）。
+            return (
+                httpx.Response(
+                    status_code=resp.status_code,
+                    headers=resp.headers,
+                    content=raw_bytes,
+                    request=req,
+                ),
+                200,
+                b"",
+            )
 
         return resp, 200, b""
 
@@ -1000,6 +1207,8 @@ class UpstreamClient:
     async def _fetch_cn_models(self, account: Account) -> list[ModelInfo]:
         base = self._chat_base(account)
         headers = cn_model_headers(account)
+        # 每个账号绑定的发送点都要守卫：product 与 enterprise 是两次独立请求。
+        self._check_dispatch(account)
         req = self.http.build_request("GET", f"{base}/v3/config", headers=headers)
         product: dict[str, Any] = {}
         product_error: Exception | None = None
@@ -1010,14 +1219,21 @@ class UpstreamClient:
             product = data
         except (UpstreamError, httpx.HTTPError) as err:
             product_error = err
+            # 凭证失效 / 账号已被并发锁定换号：立即上抛，不再打企业模型接口。
+            if is_auth_error(err) or isinstance(err, CredentialSuperseded):
+                raise
 
         enterprise: list[Any] = []
         if re.fullmatch(r"[A-Za-z0-9_-]+", account.enterprise_id):
+            self._check_dispatch(account)
             url = f"{base}/console/enterprises/{account.enterprise_id}/config/models"
             req = self.http.build_request("GET", url, headers=headers)
             try:
                 data = await self._do_json(req)
-            except (UpstreamError, httpx.HTTPError):
+            except (UpstreamError, httpx.HTTPError) as err:
+                # 凭证失效同样不得被吞掉（否则会拿被拒凭证继续跑完整个目录）。
+                if is_auth_error(err):
+                    raise
                 logger.debug("CN enterprise model config unavailable; using product model config")
             else:
                 if isinstance(data, list):
@@ -1156,6 +1372,9 @@ class UpstreamClient:
         json_body: Any = None,
     ) -> Any:
         self._require_growth(account)
+        # travel_once 等链路会串行发多个 growth 子请求：每次派发前都要校验，
+        # 否则 buddy_info 期间被并发聊天锁定后仍会用旧 token 打 agreement/depart。
+        self._check_dispatch(account)
         chat_base = self._chat_base(account)
         url = f"{chat_base}{path}"
         headers = billing_headers(account)
@@ -1222,6 +1441,8 @@ class UpstreamClient:
         """对单账号推进一趟旅行状态机（单趟只执行一个动作）。
 
         国际版无成长中心接口：直接返回 skip，**不发请求**。
+        凭证失效（auth）异常会原样上抛，让调用方立即锁定账号并停止后续调用；
+        其余错误仍按既有语义折叠为 ``action="error"``。
         """
         if not supports_checkin(account):
             return TravelResult(
@@ -1233,6 +1454,8 @@ class UpstreamClient:
         try:
             buddy = await self.buddy_info(account)
         except Exception as err:
+            if is_auth_error(err) or isinstance(err, CredentialSuperseded):
+                raise
             res.action = "error"
             res.message = f"查询猫档案失败: {err}"
             return res
@@ -1241,6 +1464,8 @@ class UpstreamClient:
             try:
                 await self.buddy_agreement(account)
             except Exception as err:
+                if is_auth_error(err) or isinstance(err, CredentialSuperseded):
+                    raise
                 res.action = "error"
                 res.message = f"同意协议失败: {err}"
                 return res
@@ -1248,6 +1473,8 @@ class UpstreamClient:
             try:
                 await self.buddy_first(account)
             except Exception as err:
+                if is_auth_error(err) or isinstance(err, CredentialSuperseded):
+                    raise
                 if is_buddy_task_incomplete(err):
                     res.action = "skip"
                     res.message = "领养门槛未达标（今日不再重试）"
@@ -1264,6 +1491,8 @@ class UpstreamClient:
         try:
             st = await self.travel_status(account)
         except Exception as err:
+            if is_auth_error(err) or isinstance(err, CredentialSuperseded):
+                raise
             res.action = "error"
             res.message = f"查询旅行状态失败: {err}"
             return res
@@ -1276,6 +1505,8 @@ class UpstreamClient:
             try:
                 await self.travel_depart(account, 4)
             except Exception as err:
+                if is_auth_error(err) or isinstance(err, CredentialSuperseded):
+                    raise
                 if is_buddy_task_incomplete(err):
                     res.action = "skip"
                     res.message = "派出条件未满足，今日跳过"
@@ -1290,6 +1521,8 @@ class UpstreamClient:
             try:
                 reward = await self.travel_claim(account, st.record_id)
             except Exception as err:
+                if is_auth_error(err) or isinstance(err, CredentialSuperseded):
+                    raise
                 res.action = "error"
                 res.message = f"领奖失败: {err}"
                 return res

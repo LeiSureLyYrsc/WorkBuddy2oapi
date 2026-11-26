@@ -17,8 +17,14 @@ export interface Account {
   has_refresh_token: boolean
 
   in_gateway: boolean
-  /** healthy | cooling | disabled | token_expired | gateway_unreachable | missing_credential | unknown */
+  /** healthy | cooling | reauth_required | disabled | token_expired | gateway_unreachable | missing_credential | unknown */
   status: string
+  /** 上游判定会话失效、停止调度，等待重新授权 */
+  reauth_required?: boolean
+  /** 上游返回的错误码（如 12153），仅用于展示，不含凭证 */
+  auth_error_code?: string
+  /** 首次判定需要重新授权的时间（ISO8601） */
+  auth_error_at?: string
 
   cooling: boolean
   cool_kind?: string
@@ -71,6 +77,8 @@ export interface Overview {
   healthy: number
   cooling: number
   disabled: number
+  /** 需要重新授权的账号数（旧后端可能不返回，按 0 处理） */
+  reauth_required?: number
   in_flight_full: number
   in_flight: number
   sticky_sessions: number
@@ -141,6 +149,10 @@ export interface TaskItem {
   reward?: number
   started_at: string
   ended_at: string
+  /** 后端标记的跳过（例如账号待重新授权），只用于展示，不参与统计换算。 */
+  skipped?: boolean
+  /** 后端给出的稳定原因码，例如 account_reauth_required。 */
+  code?: string
 }
 
 export interface TaskView {
@@ -178,6 +190,8 @@ export interface LoginSession {
   saved: boolean
   file?: string
   restart?: string
+  /** 重新授权时回传的目标账号（仅 /api/accounts/{uid}/reauth 会带） */
+  target_uid?: string
 }
 
 export interface Model {

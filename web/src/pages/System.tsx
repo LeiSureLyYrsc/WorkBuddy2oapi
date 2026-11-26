@@ -4,6 +4,8 @@ import { Link } from 'react-router-dom'
 import { api, ApiError } from '../api'
 import type { SessionInfo, SystemInfo, TaskListResponse } from '../types'
 import { Alert, Badge, fmtDuration, fmtISO, Modal, Spinner } from '../ui'
+import { useNotify } from '../notify'
+import { useSessionGate } from '../session'
 
 export default function System({
   session,
@@ -16,8 +18,9 @@ export default function System({
   const [tasks, setTasks] = useState<TaskListResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
   const [showPassword, setShowPassword] = useState(false)
+  const notify = useNotify()
+  const gate = useSessionGate()
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
@@ -35,10 +38,11 @@ export default function System({
 
   useEffect(() => {
     void load()
-    const timer = setInterval(() => void load(true), 20_000)
+    const timer = setInterval(() => {
+      if (!gate.suspended) void load(true)
+    }, 20_000)
     return () => clearInterval(timer)
-  }, [load])
-
+  }, [load, gate.suspended])
   if (loading && !info) return <Spinner label="正在加载系统信息…" />
 
   const gatewayServiceOK = info?.gateway_health?.service === 'workbuddy2api'
@@ -57,11 +61,6 @@ export default function System({
         </div>
       </div>
 
-      {notice && (
-        <Alert kind="ok" onClose={() => setNotice(null)}>
-          {notice}
-        </Alert>
-      )}
       {error && (
         <Alert kind="error" onClose={() => setError(null)}>
           {error}
@@ -230,8 +229,9 @@ curl ${info?.gateway_url || 'http://127.0.0.1:7863'}/v1/chat/completions \\
         <ChangePasswordDialog
           currentUser={session.username}
           onClose={() => setShowPassword(false)}
-          onDone={async () => {
+          onDone={async (msg) => {
             setShowPassword(false)
+            notify.ok(msg || '口令已修改', { key: 'password', detail: '其他设备上的旧会话已失效' })
             await onSessionRefresh()
           }}
         />
@@ -248,7 +248,7 @@ function ChangePasswordDialog({
 }: {
   currentUser: string
   onClose: () => void
-  onDone: () => Promise<void>
+  onDone: (msg: string) => Promise<void>
 }) {
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
@@ -277,7 +277,7 @@ function ChangePasswordDialog({
       const res = await api.changePassword(current, next, newUsername)
       setDone(res.message || '口令已修改')
       // 改成功后可无缝继续（后端已重发会话 Cookie）。
-      await onDone()
+      await onDone(res.message || '口令已修改')
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '修改失败')
     } finally {

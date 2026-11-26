@@ -1,4 +1,5 @@
-// Login.tsx 面板登录页。
+// Login.tsx 面板首次登录页：只在「后端明确回答未登录」时出现。
+// 连不上后端由 App 的 BootError 负责，会话过期由 SessionExpired 面板负责，三者不混用。
 import { useState } from 'react'
 import { api, ApiError } from '../api'
 import type { SessionInfo } from '../types'
@@ -6,16 +7,12 @@ import { Alert, Spinner } from '../ui'
 
 export default function Login({
   info,
-  banner,
-  onCloseBanner,
   onSuccess,
 }: {
   info: SessionInfo | null
-  banner: string | null
-  onCloseBanner: () => void
   onSuccess: () => Promise<SessionInfo | null>
 }) {
-  const [username, setUsername] = useState('admin')
+  const [username, setUsername] = useState(info?.username || 'admin')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -37,18 +34,19 @@ export default function Login({
   return (
     <div className="login-wrap">
       <div className="login-card">
-        <div className="login-logo">WB</div>
+        <div className="login-logo" aria-hidden="true">
+          WB
+        </div>
         <h1>WorkBuddy 控制台</h1>
         <div className="sub">workbuddy2api 网关管理面板</div>
 
-        {banner && <Alert kind="warn" onClose={onCloseBanner}>{banner}</Alert>}
         {error && <Alert kind="error">{error}</Alert>}
 
         <form onSubmit={submit}>
           <div className="field">
-            <label htmlFor="u">用户名</label>
+            <label htmlFor="login-username">用户名</label>
             <input
-              id="u"
+              id="login-username"
               type="text"
               value={username}
               autoComplete="username"
@@ -57,9 +55,9 @@ export default function Login({
             />
           </div>
           <div className="field">
-            <label htmlFor="p">密码</label>
+            <label htmlFor="login-password">密码</label>
             <input
-              id="p"
+              id="login-password"
               type="password"
               value={password}
               autoComplete="current-password"
@@ -78,11 +76,13 @@ export default function Login({
         </form>
 
         {info?.using_default_password && (
-          <div className="alert alert-info" style={{ marginTop: 16, marginBottom: 0, fontSize: 12.5 }}>
-            <span className="alert-icon">ℹ️</span>
-            <div>
-              当前使用默认口令 <span className="mono">admin / workbuddy</span>。首次登录后请修改：在服务端配置文件中设置
-              <span className="mono"> ui.username / ui.password</span>，或设置环境变量
+          <div className="alert alert-info login-hint">
+            <span className="alert-icon" aria-hidden="true">
+              ℹ️
+            </span>
+            <div className="alert-body">
+              当前使用默认口令 <span className="mono">admin / workbuddy</span>。首次登录后请在服务端配置
+              <span className="mono"> console.username / console.password</span>，或设置环境变量
               <span className="mono"> WBGUI_PASSWORD</span>。
             </div>
           </div>

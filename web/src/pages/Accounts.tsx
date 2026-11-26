@@ -1,50 +1,82 @@
-// Accounts.tsx 账号管理：列表 / 筛选 / 单账号操作 / 批量任务 / 详情 / 导入导出。
+// Accounts.tsx 账号管理：状态优先的列表（桌面表格 / 移动卡片）+ 就地恢复 + 批量任务。
+//
+// 设计原则：
+//   * 一行只留一个主操作（需要处理时是「重新授权」，正常时是「详情」），其余收进「⋯」菜单。
+//   * 批量操作必须显式区分「已选 N 个」与「全部 N 个」，后者要二次确认。
+//   * 别名 / 导入 / 导出 / 详情这些既有能力全部保留，键盘可达。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { api, ApiError } from '../api'
 import type { Account, AccountProfile, SessionInfo } from '../types'
 import {
   Alert,
   Badge,
   ConfirmDialog,
-  coolKindText,
-  displayName,
   Empty,
-  fmtDuration,
+  Menu,
+  Modal,
+  Segmented,
+  Spinner,
+  StatusBadge,
+  accountGroup,
+  displayName,
+  fmtCountdown,
   fmtISO,
   fmtNum,
   fmtTime,
-  Modal,
-  Spinner,
-  statusBadge,
+  statusInfo,
+  type AccountGroup,
 } from '../ui'
+import { useNotify } from '../notify'
+import { useSessionGate } from '../session'
 import TaskProgress from './TaskProgress'
 
-type Filter = 'all' | 'healthy' | 'cooling' | 'problem' | 'expiring'
+type Filter = 'all' | 'healthy' | 'cooling' | 'blocked' | 'expiring'
+
+type BatchKind = 'checkin' | 'refresh' | 'travel' | 'credits'
+type BatchScope = 'selected' | 'all'
+
+const FILTER_LABEL: Record<Filter, string> = {
+  all: '全部',
+  healthy: '正常',
+  cooling: '冷却中',
+  blocked: '待重新授权',
+  expiring: '待续期',
+}
 
 export default function Accounts({ session }: { session: SessionInfo }) {
+  const notify = useNotify()
+  const navigate = useNavigate()
+  const [params, setParams] = useSearchParams()
+  const gate = useSessionGate()
+
   const [accounts, setAccounts] = useState<Account[]>([])
   const [fileIssues, setFileIssues] = useState<string[]>([])
-  const [gatewayOK, setGatewayOK] = useState(true)
-  const [gatewayError, setGatewayError] = useState<string | undefined>()
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<{ kind: 'ok' | 'error' | 'warn'; text: string } | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   const [filter, setFilter] = useState<Filter>('all')
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [busyUid, setBusyUid] = useState<string | null>(null)
+  const [syncing, setSyncing] = useState(false)
 
   const [detailUid, setDetailUid] = useState<string | null>(null)
   const [aliasTarget, setAliasTarget] = useState<Account | null>(null)
   const [aliasFromDetail, setAliasFromDetail] = useState<string | null>(null)
   const [exportTarget, setExportTarget] = useState<Account | null>(null)
-  const [taskId, setTaskId] = useState<string | null>(null)
-  const [showImport, setShowImport] = useState(false)
-  const [syncing, setSyncing] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<Account | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [taskId, setTaskId] = useState<string | null>(null)
+  const [showImport, setShowImport] = useState(false)
+  const [batchPending, setBatchPending] = useState<{ kind: BatchKind; scope: BatchScope; uids: string[] } | null>(null)
+  const [focusUid, setFocusUid] = useState<string | null>(params.get('focus'))
+  const [issuesOpen, setIssuesOpen] = useState(false)
+  /** 已经滚动定位过的 uid：轮询刷新时不能重复滚动，抢走用户视线。 */
+  const scrolledFocusRef = useRef<string | null>(null)
+  const rowRefs = useRef(new Map<string, HTMLLIElement>())
+
+  const writeDisabled = session.read_only
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
@@ -52,11 +84,9 @@ export default function Accounts({ session }: { session: SessionInfo }) {
       const res = await api.accounts()
       setAccounts(res.accounts ?? [])
       setFileIssues(res.file_issues ?? [])
-      setGatewayOK(res.gateway_ok)
-      setGatewayError(res.gateway_error)
-      setError(null)
+      setLoadError(null)
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '加载账号失败')
+      setLoadError(err instanceof ApiError ? err.message : '加载账号失败')
     } finally {
       setLoading(false)
     }
@@ -64,9 +94,32 @@ export default function Accounts({ session }: { session: SessionInfo }) {
 
   useEffect(() => {
     void load()
-    const timer = setInterval(() => void load(true), 20_000)
-    return () => clearInterval(timer)
-  }, [load])
+    // 会话过期期间暂停轮询：否则用户点了「稍后处理」也会被后台 401 反复拉回面板。
+    const timer = window.setInterval(() => {
+      if (!gate.suspended) void load(true)
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [load, gate.suspended])
+
+  // 从仪表盘/深链进入时读取筛选；focus 用于定位刚恢复的账号。
+  // focus 被移除时同步清空，避免残留高亮让人以为还在定位。
+  useEffect(() => {
+    const f = params.get('filter') as Filter | null
+    if (f && f in FILTER_LABEL) setFilter(f)
+    const focus = params.get('focus')
+    setFocusUid(focus)
+    if (!focus) scrolledFocusRef.current = null
+  }, [params])
+
+  const counts = useMemo(() => {
+    const c: Record<AccountGroup, number> = { healthy: 0, cooling: 0, blocked: 0, other: 0 }
+    let expiring = 0
+    for (const a of accounts) {
+      c[accountGroup(a)] += 1
+      if (a.expired || a.needs_refresh) expiring += 1
+    }
+    return { ...c, expiring }
+  }, [accounts])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -74,30 +127,57 @@ export default function Accounts({ session }: { session: SessionInfo }) {
       if (
         q &&
         !a.uid.toLowerCase().includes(q) &&
-        !a.nickname.toLowerCase().includes(q) &&
+        !(a.nickname || '').toLowerCase().includes(q) &&
         !(a.alias || '').toLowerCase().includes(q)
-      )
+      ) {
         return false
+      }
       switch (filter) {
         case 'healthy':
-          return a.status === 'healthy'
+          return accountGroup(a) === 'healthy'
         case 'cooling':
-          return a.status === 'cooling'
-        case 'problem':
-          return a.status === 'disabled' || a.status === 'token_expired' || a.status === 'missing_credential'
+          return accountGroup(a) === 'cooling'
+        case 'blocked':
+          return accountGroup(a) === 'blocked'
         case 'expiring':
-          return a.expired || a.needs_refresh
+          return Boolean(a.expired || a.needs_refresh)
         default:
           return true
       }
     })
   }, [accounts, filter, query])
 
-  const allSelected = filtered.length > 0 && filtered.every((a) => selected.has(a.uid))
-  const targetUIDs = useMemo(
-    () => (selected.size > 0 ? [...selected] : []),
-    [selected],
+  const maxCredits = useMemo(
+    () => filtered.reduce((m, a) => Math.max(m, a.live_credits ?? a.credits ?? 0), 0),
+    [filtered],
   )
+
+  const allSelected = filtered.length > 0 && filtered.every((a) => selected.has(a.uid))
+  const selectedInView = filtered.filter((a) => selected.has(a.uid)).length
+
+  // 首次拿到账号数据后把目标行滚进视野（仅一次；轮询刷新不重复触发）。
+  // 目标被当前筛选/搜索藏起来时，先放宽到「全部」并清空搜索，否则用户看不到自己点的那一行。
+  useEffect(() => {
+    if (!focusUid) return
+    if (scrolledFocusRef.current === focusUid) return
+    const target = rowRefs.current.get(focusUid)
+    if (!target) {
+      if (accounts.some((a) => a.uid === focusUid) && !filtered.some((a) => a.uid === focusUid)) {
+        if (filter !== 'all') setFilter('all')
+        if (query) setQuery('')
+      }
+      return
+    }
+    scrolledFocusRef.current = focusUid
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    target.scrollIntoView({ block: 'center', behavior: reduce ? 'auto' : 'smooth' })
+    // 把键盘焦点放到账号名按钮上（稳定的身份入口，也是打开详情的控件）。
+    // 不用行内主操作：恢复后主操作会随状态变化（签到/重新授权），焦点跟着变会令人困惑。
+    const control =
+      target.querySelector<HTMLElement>('.acct-name') ||
+      target.querySelector<HTMLElement>('.acct-actions button')
+    control?.focus({ preventScroll: true })
+  }, [focusUid, accounts, filtered, filter, query])
 
   const toggleAll = () => {
     if (allSelected) {
@@ -116,40 +196,72 @@ export default function Accounts({ session }: { session: SessionInfo }) {
     })
   }
 
-  /** runSingle 执行单账号操作并展示结果。 */
+  const clearFocus = () => {
+    if (!params.get('focus')) return
+    const next = new URLSearchParams(params)
+    next.delete('focus')
+    setParams(next, { replace: true })
+    setFocusUid(null)
+  }
+
+  /**
+   * goReauth 进入重新授权向导。
+   * URL 里只放 uid（别名是用户数据，不写进地址栏/历史记录）；
+   * 展示名通过 router state 传递，刷新丢失时由向导回查本地账号补齐。
+   */
+  const goReauth = (a: Account) => {
+    const q = new URLSearchParams({ reauth: a.uid })
+    navigate(`/login?${q.toString()}`, {
+      state: { reauthName: displayName(a) },
+    })
+  }
+
+  /** runSingle 执行单账号操作：结果走全局 toast，页面不插入横幅。 */
   const runSingle = async (a: Account, action: 'checkin' | 'refresh' | 'travel' | 'credits') => {
     setBusyUid(a.uid)
-    setNotice(null)
     try {
-      if (action === 'checkin' || action === 'refresh' || action === 'travel') {
+      if (action === 'credits') {
+        const c = await api.accountCredits(a.uid)
+        notify.ok(`${displayName(a)}：剩余 ${fmtNum(c.remain)} / 总量 ${fmtNum(c.size)}`, {
+          key: `credits:${a.uid}`,
+          detail: `${c.packages} 个套餐`,
+        })
+      } else {
         const res =
           action === 'checkin'
             ? await api.accountCheckin(a.uid)
             : action === 'refresh'
               ? await api.accountRefresh(a.uid)
               : await api.accountTravel(a.uid)
-        setNotice({
-          kind: res.ok ? 'ok' : 'error',
-          text: `${displayName(a)}：${res.message}${res.reward ? `（+${res.reward}）` : ''}`,
-        })
-      } else {
-        const c = await api.accountCredits(a.uid)
-        setNotice({
-          kind: 'ok',
-          text: `${displayName(a)}：剩余 ${fmtNum(c.remain)} / 总量 ${fmtNum(c.size)}（${c.packages} 个套餐）`,
-        })
+        const text = `${displayName(a)}：${res.message}${res.reward ? `（+${res.reward}）` : ''}`
+        if (res.ok) notify.ok(text, { key: `${action}:${a.uid}` })
+        else notify.warn(text, { key: `${action}:${a.uid}` })
       }
       await load(true)
     } catch (err) {
-      setNotice({ kind: 'error', text: err instanceof ApiError ? err.message : '操作失败' })
+      const locked = err instanceof ApiError && err.code === 'account_reauth_required'
+      if (locked) {
+        // 后端刚刚判定该账号需要重新授权：立刻刷新，让列表出现主操作按钮，
+        // 而不是让用户对着一个已失效的「签到」反复点。
+        notify.warn(`${displayName(a)} 已停止调用：需要重新授权`, {
+          key: `reauth:${a.uid}`,
+          detail: '列表已更新，点该行的「重新授权」恢复',
+        })
+        await load(true)
+      } else {
+        const msg = err instanceof ApiError ? err.message : '操作失败'
+        notify.error(msg, {
+          key: `${action}:${a.uid}`,
+          detail: `${displayName(a)} · ${actionLabel(action)}`,
+        })
+      }
     } finally {
       setBusyUid(null)
     }
   }
 
-  /** runBatch 提交批量任务。 */
-  const runBatch = async (kind: 'checkin' | 'refresh' | 'travel' | 'credits') => {
-    setNotice(null)
+  /** runBatch 提交批量任务：uids 永远是调用方给出的明确快照（选择或全部）。 */
+  const runBatch = async (kind: BatchKind, scope: BatchScope, uids: string[]) => {
     try {
       const fn =
         kind === 'checkin'
@@ -159,26 +271,44 @@ export default function Accounts({ session }: { session: SessionInfo }) {
             : kind === 'travel'
               ? api.batchTravel
               : api.batchCredits
-      const task = await fn(targetUIDs)
+      const task = await fn(uids)
       setTaskId(task.id)
+      notify.info(`已提交：${actionLabel(kind)}`, {
+        key: `batch:${kind}`,
+        detail:
+          scope === 'all'
+            ? `作用于全部 ${uids.length} 个账号`
+            : `作用于已选 ${uids.length} 个账号`,
+      })
     } catch (err) {
-      setNotice({ kind: 'error', text: err instanceof ApiError ? err.message : '任务提交失败' })
+      notify.error(err instanceof ApiError ? err.message : '任务提交失败', { key: `batch:${kind}` })
     }
+  }
+
+  /** askSelectedConfirm 已选范围：确认后按快照提交，避免执行期间列表变化改到别人。 */
+  const askSelectedConfirm = (kind: BatchKind) => {
+    const snapshot = [...selected]
+    if (snapshot.length === 0) return
+    setBatchPending({ kind, scope: 'selected', uids: snapshot })
+  }
+
+  /** askAllBatch 全部范围：先记录按 uid 的快照，确认后按快照提交，不发送空列表。 */
+  const askAllBatch = (kind: BatchKind) => {
+    const snapshot = accounts.map((a) => a.uid)
+    if (snapshot.length === 0) return
+    setBatchPending({ kind, scope: 'all', uids: snapshot })
   }
 
   const handleSync = async () => {
     setSyncing(true)
-    setNotice(null)
     try {
       const res = await api.syncAccounts()
-      let msg = res.message
-      if (res.file_issues && res.file_issues.length > 0) {
-        msg += `（发现 ${res.file_issues.length} 个异常文件）`
-      }
-      setNotice({ kind: res.ok ? 'ok' : 'warn', text: msg })
-      void load()
+      const extra = res.file_issues && res.file_issues.length > 0 ? `（${res.file_issues.length} 个异常文件）` : ''
+      if (res.ok) notify.ok(res.message + extra, { key: 'sync' })
+      else notify.warn(res.message + extra, { key: 'sync' })
+      await load(true)
     } catch (err) {
-      setNotice({ kind: 'error', text: err instanceof ApiError ? err.message : '同步失败' })
+      notify.error(err instanceof ApiError ? err.message : '同步失败', { key: 'sync' })
     } finally {
       setSyncing(false)
     }
@@ -188,10 +318,9 @@ export default function Accounts({ session }: { session: SessionInfo }) {
     if (!deleteTarget) return
     const target = deleteTarget
     setDeleting(true)
-    setNotice(null)
     try {
       const res = await api.deleteAccount(target.uid)
-      setNotice({ kind: 'ok', text: res.message })
+      notify.ok(res.message, { key: `delete:${target.uid}` })
       setDeleteTarget(null)
       setSelected((prev) => {
         if (!prev.has(target.uid)) return prev
@@ -202,329 +331,450 @@ export default function Accounts({ session }: { session: SessionInfo }) {
       if (detailUid === target.uid) setDetailUid(null)
       await load(true)
     } catch (err) {
-      setNotice({ kind: 'error', text: err instanceof ApiError ? err.message : '删除失败' })
+      notify.error(err instanceof ApiError ? err.message : '删除失败', { key: `delete:${target.uid}` })
     } finally {
       setDeleting(false)
     }
   }
 
-  const writeDisabled = session.read_only
-
-  /** applyAlias 本地更新列表上的别名，让保存后无需等轮询就能看到新名字。 */
   const applyAlias = (uid: string, next: string) => {
     setAccounts((prev) => prev.map((a) => (a.uid === uid ? { ...a, alias: next } : a)))
   }
 
+  const total = accounts.length
+  const filterOptions: { value: Filter; label: string; count: number; tone?: 'ok' | 'warn' | 'danger' | 'dim' }[] = [
+    { value: 'all', label: FILTER_LABEL.all, count: total },
+    { value: 'healthy', label: FILTER_LABEL.healthy, count: counts.healthy, tone: 'ok' },
+    { value: 'cooling', label: FILTER_LABEL.cooling, count: counts.cooling, tone: 'warn' },
+    { value: 'blocked', label: FILTER_LABEL.blocked, count: counts.blocked, tone: 'danger' },
+    { value: 'expiring', label: FILTER_LABEL.expiring, count: counts.expiring, tone: 'warn' },
+  ]
+
   return (
-    <>
+    <div className="page-accounts">
       <div className="page-head">
         <div>
           <h1>账号管理</h1>
           <p>
-            共 {accounts.length} 个账号
+            共 {total} 个账号
             {selected.size > 0 && <span className="text-accent"> · 已选 {selected.size} 个</span>}
+            {counts.blocked > 0 && <span className="text-danger"> · {counts.blocked} 个待重新授权</span>}
           </p>
         </div>
         <div className="page-actions">
-          <button className="btn" onClick={() => void load()} disabled={loading}>
-            {loading ? <Spinner /> : '🔄'} 刷新
+          <button type="button" className="btn" onClick={() => void load()} disabled={loading}>
+            {loading ? <Spinner /> : null} 刷新
           </button>
-          <button className="btn" onClick={() => void handleSync()} disabled={syncing}>
-            {syncing ? <Spinner /> : '🔄'} 从磁盘同步
+          <button type="button" className="btn" onClick={() => void handleSync()} disabled={syncing}>
+            {syncing ? <Spinner /> : null} 从磁盘同步
           </button>
-          <button className="btn" onClick={() => setShowImport(true)} disabled={writeDisabled} title={writeDisabled ? '只读模式' : ''}>
-            📥 导入凭证
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setShowImport(true)}
+            disabled={writeDisabled}
+            title={writeDisabled ? '只读模式，无法导入凭证' : '粘贴或选择 JSON 凭证文件导入'}
+          >
+            导入凭证
           </button>
           <Link className="btn btn-primary" to="/login">
-            ➕ 添加账号
+            添加账号
           </Link>
         </div>
       </div>
 
-      {writeDisabled && (
-        <Alert kind="warn">
-          服务端已开启只读模式，签到 / 刷新 / 别名 / 删除等写操作已禁用；搜索、查看详情和导出凭证仍然可用。
-        </Alert>
-      )}
-      {notice && (
-        <Alert kind={notice.kind} onClose={() => setNotice(null)}>
-          {notice.text}
-        </Alert>
-      )}
-      {error && <Alert kind="error">{error}</Alert>}
-      {!gatewayOK && (
-        <Alert kind="warn">
-          网关当前不可达{gatewayError ? `：${gatewayError}` : ''}。账号状态显示的是磁盘凭证信息，运行态为未知。
+      {/* 只读状态由外壳统一提示一次；这里不再重复横幅，
+          具体哪些按钮被禁用由各自 title / 菜单 hint 就地说明。 */}
+      {loadError && (
+        <Alert kind="error" title="账号列表加载失败">
+          {loadError}
+          <div className="desc-inline">
+            <button type="button" className="btn btn-sm" onClick={() => void load()}>
+              重试
+            </button>
+          </div>
         </Alert>
       )}
       {fileIssues.length > 0 && (
-        <Alert kind="warn">
-          <strong>凭证目录存在无法解析的文件：</strong>
-          <ul style={{ margin: '5px 0 0', paddingLeft: 18 }}>
-            {fileIssues.map((i) => (
-              <li key={i} className="mono" style={{ fontSize: 12 }}>
-                {i}
-              </li>
-            ))}
-          </ul>
-        </Alert>
-      )}
-
-      {/* 批量操作区 */}
-      <div className="card">
-        <div className="card-head">
-          <h2>批量操作</h2>
-          <span className="hint">
-            {selected.size > 0 ? `作用于已选 ${selected.size} 个账号` : '未选择时作用于全部账号'}
-          </span>
-        </div>
-        <div className="page-actions">
-          <button className="btn" onClick={() => void runBatch('checkin')} disabled={writeDisabled || accounts.length === 0}>
-            ✅ 批量签到
+        <div className="banner banner-warn" role="status">
+          <button type="button" className="banner-toggle" aria-expanded={issuesOpen} onClick={() => setIssuesOpen((v) => !v)}>
+            <strong>凭证目录有 {fileIssues.length} 个无法解析的文件</strong>
+            <span>{issuesOpen ? '收起' : '查看'}</span>
           </button>
-          <button className="btn" onClick={() => void runBatch('refresh')} disabled={writeDisabled || accounts.length === 0}>
-            🔑 批量刷新 Token
-          </button>
-          <button className="btn" onClick={() => void runBatch('travel')} disabled={writeDisabled || accounts.length === 0}>
-            🐱 批量猫猫旅行
-          </button>
-          <button className="btn" onClick={() => void runBatch('credits')} disabled={accounts.length === 0}>
-            💰 批量查积分
-          </button>
-          {selected.size > 0 && (
-            <button className="btn btn-ghost" onClick={() => setSelected(new Set())}>
-              清除选择
-            </button>
+          {issuesOpen && (
+            <ul className="list-tight mono">
+              {fileIssues.map((i) => (
+                <li key={i}>{i}</li>
+              ))}
+            </ul>
           )}
         </div>
-        <div className="field" style={{ marginTop: 13, marginBottom: 0 }}>
-          <div className="desc">
-            批量任务在后台串行执行（账号间限速，避免触发上游风控），可随时关闭进度窗口，任务会继续跑完。
-          </div>
+      )}
+
+      {total > 0 && (
+        <div className="health-strip" aria-label="账号池健康度">
+          {(['healthy', 'cooling', 'blocked', 'other'] as AccountGroup[]).map((g) => {
+            const n = counts[g]
+            if (n === 0) return null
+            return (
+              <span
+                key={g}
+                className={`health-seg health-${g}`}
+                style={{ flexGrow: n }}
+                title={`${GROUP_LABEL[g]} ${n} 个`}
+              >
+                {n}
+              </span>
+            )
+          })}
+        </div>
+      )}
+
+      <div className="toolbar">
+        <Segmented
+          ariaLabel="按状态筛选账号"
+          value={filter}
+          options={filterOptions}
+          onChange={(v) => {
+            setFilter(v)
+            clearFocus()
+          }}
+        />
+        <div className="toolbar-right">
+          <input
+            type="search"
+            className="search-input"
+            placeholder="搜索别名 / 昵称 / uid"
+            aria-label="搜索账号"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
         </div>
       </div>
 
-      {/* 账号列表 */}
-      <div className="card">
-        <div className="card-head">
-          <h2>账号列表</h2>
-          <div className="page-actions">
-            <input
-              type="text"
-              placeholder="搜索别名 / uid / 昵称…"
-              aria-label="搜索账号"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              style={{ width: 190 }}
-            />
-            <select
-              value={filter}
-              aria-label="按状态筛选"
-              onChange={(e) => setFilter(e.target.value as Filter)}
-              style={{ width: 150 }}
+      {/* 批量条：只有勾选后才出现，明确写出作用范围 */}
+      {selected.size > 0 && (
+        <div className="selection-bar" role="region" aria-label="批量操作">
+          <div className="selection-count">
+            已选 <strong>{selected.size}</strong> 个
+            {selectedInView !== selected.size && <span className="text-faint">（当前筛选内 {selectedInView} 个）</span>}
+          </div>
+          <div className="selection-actions">
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={writeDisabled}
+              onClick={() => askSelectedConfirm('checkin')}
             >
-              <option value="all">全部</option>
-              <option value="healthy">仅正常</option>
-              <option value="cooling">仅冷却中</option>
-              <option value="problem">仅异常</option>
-              <option value="expiring">Token 需刷新</option>
-            </select>
+              批量签到
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={writeDisabled}
+              onClick={() => askSelectedConfirm('refresh')}
+            >
+              批量刷新
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={writeDisabled}
+              onClick={() => askSelectedConfirm('travel')}
+            >
+              批量猫猫
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => askSelectedConfirm('credits')}>
+              批量查积分
+            </button>
+            <button type="button" className="btn btn-sm btn-ghost" onClick={() => setSelected(new Set())}>
+              清除选择
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="card card-list">
+        <div className="card-head">
+          <h2>
+            {FILTER_LABEL[filter]} · {filtered.length}
+          </h2>
+          <div className="page-actions">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={toggleAll}
+              disabled={filtered.length === 0}
+              aria-pressed={allSelected}
+            >
+              {allSelected ? '取消全选' : '全选当前筛选'}
+            </button>
+            <Menu
+              label="批量"
+              ariaLabel="全部账号批量操作菜单"
+              title="这些操作作用于全部账号，会先请你确认"
+              items={[
+                { key: 'checkin', label: '全部账号签到', onSelect: () => askAllBatch('checkin'), disabled: writeDisabled },
+                { key: 'refresh', label: '全部账号刷新 Token', onSelect: () => askAllBatch('refresh'), disabled: writeDisabled },
+                { key: 'travel', label: '全部账号猫猫旅行', onSelect: () => askAllBatch('travel'), disabled: writeDisabled },
+                { key: 'credits', label: '全部账号查积分', onSelect: () => askAllBatch('credits') },
+              ]}
+            />
           </div>
         </div>
 
         {loading && accounts.length === 0 ? (
-          <Spinner label="加载中…" />
+          <div className="list-loading">
+            <Spinner label="加载账号中…" />
+          </div>
         ) : filtered.length === 0 ? (
-          <Empty>
-            {accounts.length === 0 ? (
-              <>
-                还没有任何账号。
-                <div style={{ marginTop: 10 }}>
-                  <Link className="btn btn-primary btn-sm" to="/login">
-                    ➕ 添加第一个账号
-                  </Link>
-                </div>
-              </>
-            ) : (
-              '没有符合筛选条件的账号'
-            )}
+          <Empty
+            action={
+              accounts.length === 0 ? (
+                <Link className="btn btn-primary btn-sm" to="/login">
+                  添加第一个账号
+                </Link>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setFilter('all')
+                    setQuery('')
+                  }}
+                >
+                  清除筛选
+                </button>
+              )
+            }
+          >
+            {accounts.length === 0 ? '还没有任何账号。' : '没有符合筛选条件的账号。'}
           </Empty>
         ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th style={{ width: 34 }}>
-                    <input type="checkbox" checked={allSelected} onChange={toggleAll} aria-label="全选" />
-                  </th>
-                  <th>账号</th>
-                  <th>状态</th>
-                  <th className="num">积分</th>
-                  <th className="num">成功 / 失败</th>
-                  <th>Token 有效期</th>
-                  <th>最近活动</th>
-                  <th style={{ minWidth: 300 }}>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((a) => {
-                  const b = statusBadge(a.status)
-                  const busy = busyUid === a.uid
-                  return (
-                    <tr key={a.uid}>
-                      <td>
-                        <input
-                          type="checkbox"
-                          checked={selected.has(a.uid)}
-                          onChange={() => toggleOne(a.uid)}
-                          aria-label={`选择 ${a.uid}`}
-                        />
-                      </td>
-                      <td>
-                        <div className="acct-name">
-                          <button
-                            className="btn btn-ghost btn-sm acct-name-btn"
-                            onClick={() => setDetailUid(a.uid)}
-                            title="查看详情"
-                            aria-label={`查看 ${displayName(a)} 的详情`}
-                          >
-                            {displayName(a)}
-                          </button>
-                          {a.alias && <Badge cls="badge-accent">本地别名</Badge>}
-                        </div>
-                        <div className="mono text-faint acct-sub">
-                          {a.alias && a.nickname ? `${a.nickname} · ` : ''}
-                          {a.uid.slice(0, 8)}
-                          {a.in_gateway && a.in_flight > 0 && (
-                            <span className="text-accent"> · 在途 {a.in_flight}</span>
-                          )}
-                        </div>
-                      </td>
-                      <td>
-                        <Badge cls={b.cls}>{b.text}</Badge>
-                        {a.cooling && (
-                          <div className="text-faint" style={{ fontSize: 11.5, marginTop: 3 }}>
-                            {coolKindText(a.cool_kind)} · 剩 {fmtDuration(a.cool_remaining_sec)}
-                          </div>
-                        )}
-                        {a.disabled && a.reason && (
-                          <div className="text-faint" style={{ fontSize: 11.5, marginTop: 3 }}>
-                            {a.reason}
-                          </div>
-                        )}
-                        {a.status === 'token_expired' && (
-                          <div className="text-faint" style={{ fontSize: 11.5, marginTop: 3 }}>
-                            需刷新或重新登录
-                          </div>
-                        )}
-                      </td>
-                      <td className="num">{fmtNum(a.live_credits ?? a.credits)}</td>
-                      <td className="num text-dim" style={{ fontSize: 12 }}>
-                        {fmtNum(a.success_count)} / {a.err_total > 0 ? <span className="text-warn">{a.err_total}</span> : '0'}
-                      </td>
-                      <td style={{ fontSize: 12 }}>
-                        {a.expired ? (
-                          <span className="text-danger">已过期</span>
-                        ) : a.needs_refresh ? (
-                          <span className="text-warn">即将过期</span>
-                        ) : (
-                          <span className="text-ok">有效</span>
-                        )}
-                        <div className="text-faint" style={{ fontSize: 11 }}>
-                          {fmtTime(a.expires_at)}
-                        </div>
-                      </td>
-                      <td style={{ fontSize: 12 }} className="text-dim">
-                        {fmtISO(a.last_success || a.last_err)}
-                      </td>
-                      <td>
-                        <div className="page-actions" style={{ gap: 5 }}>
-                          <button
-                            className="btn btn-sm"
-                            disabled={busy || writeDisabled}
-                            onClick={() => void runSingle(a, 'checkin')}
-                            title="签到并刷新余额"
-                          >
-                            签到
-                          </button>
-                          <button
-                            className="btn btn-sm"
-                            disabled={busy || writeDisabled}
-                            onClick={() => void runSingle(a, 'refresh')}
-                            title="刷新 access token"
-                          >
-                            刷新
-                          </button>
-                          <button
-                            className="btn btn-sm"
-                            disabled={busy || writeDisabled}
-                            onClick={() => void runSingle(a, 'travel')}
-                            title="推进一趟猫猫旅行"
-                          >
-                            猫猫
-                          </button>
-                          <button className="btn btn-sm" disabled={busy} onClick={() => void runSingle(a, 'credits')} title="查询余额">
-                            积分
-                          </button>
-                          <button
-                            className="btn btn-sm"
-                            disabled={writeDisabled || !a.has_file}
-                            onClick={() => setAliasTarget(a)}
-                            aria-label={
-                              a.has_file
-                                ? `修改 ${displayName(a)} 的别名`
-                                : `无法修改 ${displayName(a)} 的别名：没有本地凭证文件`
-                            }
-                            title={
-                              writeDisabled
-                                ? '只读模式，无法修改别名'
-                                : a.has_file
-                                  ? '设置本地别名，只保存在这台机器的凭证文件里'
-                                  : '该账号没有本地凭证文件，无法保存别名'
-                            }
-                          >
-                            别名
-                          </button>
-                          <button
-                            className="btn btn-sm"
-                            disabled={!a.has_file}
-                            onClick={() => setExportTarget(a)}
-                            aria-label={
-                              a.has_file
-                                ? `导出 ${displayName(a)} 的凭证`
-                                : `无法导出 ${displayName(a)} 的凭证：没有本地凭证文件`
-                            }
-                            title={
-                              a.has_file
-                                ? '导出该账号的完整凭证 JSON（含 token，可迁移到另一台机器）'
-                                : '该账号没有本地凭证文件，无可导出内容'
-                            }
-                          >
-                            导出
-                          </button>
-                          <button
-                            className="btn btn-sm btn-danger"
-                            disabled={busy || writeDisabled}
-                            onClick={() => setDeleteTarget(a)}
-                            title={
-                              writeDisabled
-                                ? '只读模式，写操作已禁用'
-                                : a.has_file
-                                  ? '删除该账号凭证文件（需二次确认）'
-                                  : '该账号没有本地凭证文件，删除将仅把它移出账号池（需二次确认）'
-                            }
-                          >
-                            删除
-                          </button>
-                          {busy && <Spinner />}
-                        </div>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
+          <>
+            <div className="acct-headline" aria-hidden="true">
+              <span />
+              <span>账号</span>
+              <span>状态</span>
+              <span className="num">积分</span>
+              <span className="num">成功 / 失败</span>
+              <span>令牌</span>
+              <span>最近活动</span>
+              <span />
+            </div>
+            <ul className="acct-list">
+              {filtered.map((a) => {
+                const s = statusInfo(a)
+                const busy = busyUid === a.uid
+                const focused = focusUid === a.uid
+                const credits = a.live_credits ?? a.credits ?? 0
+                const pct = maxCredits > 0 ? Math.max(2, Math.round((credits / maxCredits) * 100)) : 0
+                // 被上游锁定的账号（等待重新授权）会被后端以 409 拒绝一切调用类操作；
+                // 这里提前禁用，并把原因写进 title，免得用户点了才看到报错。
+                const locked = Boolean(a.reauth_required || a.status === 'reauth_required')
+                const upstreamLocked = locked || writeDisabled
+                const lockedHint = locked ? '需先重新授权，账号已停止调用' : '只读模式，写操作已禁用'
+                return (
+                  <li
+                    key={a.uid}
+                    ref={(node) => {
+                      if (node) rowRefs.current.set(a.uid, node)
+                      else rowRefs.current.delete(a.uid)
+                    }}
+                    className={`acct-row tone-${s.tone} ${focused ? 'is-focused' : ''}`}
+                    aria-label={`账号 ${displayName(a)}`}
+                  >
+                    <div className="acct-pick">
+                      <input
+                        type="checkbox"
+                        checked={selected.has(a.uid)}
+                        onChange={() => toggleOne(a.uid)}
+                        aria-label={`选择账号 ${displayName(a)}`}
+                      />
+                    </div>
+
+                    <div className="acct-identity">
+                      <button
+                        type="button"
+                        className="acct-name"
+                        onClick={() => setDetailUid(a.uid)}
+                        aria-label={`查看 ${displayName(a)} 的详情`}
+                      >
+                        {displayName(a)}
+                      </button>
+                      <div className="acct-sub">
+                        {a.alias && <Badge tone="idle">本地别名</Badge>}
+                        {a.alias && a.nickname && <span className="text-faint">{a.nickname}</span>}
+                        <span className="mono text-faint">{a.uid.slice(0, 8)}</span>
+                        {a.in_flight > 0 && <span className="text-accent">在途 {a.in_flight}</span>}
+                        {a.soft_streak ? <span className="text-warn">连续限流 {a.soft_streak}</span> : null}
+                      </div>
+                    </div>
+
+                    <div className="acct-status">
+                      <StatusBadge account={a} showHint />
+                    </div>
+
+                    <div className="acct-credits">
+                      <div className="meter" aria-hidden="true">
+                        <span style={{ width: `${pct}%` }} />
+                      </div>
+                      <span className="num">{fmtNum(credits)}</span>
+                      <span className="text-faint acct-credits-src">
+                        {a.live_credits !== undefined ? fmtISO(a.credits_at) : '缓存值'}
+                      </span>
+                    </div>
+
+                    <div className="acct-ratio num">
+                      <span className="text-ok">{fmtNum(a.success_count)}</span>
+                      <span className="text-faint"> / </span>
+                      {a.err_total > 0 ? <span className="text-warn">{fmtNum(a.err_total)}</span> : <span className="text-faint">0</span>}
+                    </div>
+
+                    <div className="acct-token">
+                      {a.expired ? (
+                        <span className="text-danger">已过期</span>
+                      ) : a.needs_refresh ? (
+                        <span className="text-warn">即将过期</span>
+                      ) : (
+                        <span className="text-ok">有效</span>
+                      )}
+                      <span className="acct-token-time">{fmtTime(a.expires_at)}</span>
+                    </div>
+
+                    <div className="acct-activity text-dim">{fmtISO(a.last_success || a.last_err)}</div>
+
+                    <div className="acct-actions">
+                      {busy && <Spinner />}
+                      {s.action === 'reauth' && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => goReauth(a)}
+                          disabled={writeDisabled}
+                          title={writeDisabled ? '只读模式，无法重新授权' : '用同一账号重新完成 OAuth 授权'}
+                          aria-label={`重新授权 ${displayName(a)}`}
+                        >
+                          重新授权
+                        </button>
+                      )}
+                      {s.action === 'refresh' && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => void runSingle(a, 'refresh')}
+                          disabled={busy || writeDisabled || locked}
+                          title={locked ? lockedHint : '刷新 access token'}
+                          aria-label={`刷新 ${displayName(a)} 的令牌`}
+                        >
+                          刷新令牌
+                        </button>
+                      )}
+                      {s.action === 'import' && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => setShowImport(true)}
+                          disabled={writeDisabled}
+                          aria-label={`导入 ${displayName(a)} 的凭证`}
+                        >
+                          导入凭证
+                        </button>
+                      )}
+                      {!s.action && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => void runSingle(a, 'checkin')}
+                          disabled={busy || upstreamLocked}
+                          title={locked ? lockedHint : '签到并刷新余额'}
+                          aria-label={`${displayName(a)} 签到`}
+                        >
+                          签到
+                        </button>
+                      )}
+                      <Menu
+                        label="⋯"
+                        ariaLabel={`${displayName(a)} 的更多操作`}
+                        title="更多操作"
+                        items={[
+                          {
+                            key: 'detail',
+                            label: '查看详情',
+                            onSelect: () => setDetailUid(a.uid),
+                          },
+                          {
+                            key: 'checkin',
+                            label: '签到',
+                            onSelect: () => void runSingle(a, 'checkin'),
+                            disabled: busy || upstreamLocked,
+                            hint: busy ? '操作进行中' : locked ? lockedHint : writeDisabled ? '只读模式' : undefined,
+                          },
+                          {
+                            key: 'refresh',
+                            label: '刷新 Token',
+                            onSelect: () => void runSingle(a, 'refresh'),
+                            disabled: busy || upstreamLocked,
+                            hint: busy ? '操作进行中' : locked ? lockedHint : writeDisabled ? '只读模式' : undefined,
+                          },
+                          {
+                            key: 'travel',
+                            label: '猫猫旅行',
+                            onSelect: () => void runSingle(a, 'travel'),
+                            disabled: busy || upstreamLocked,
+                            hint: busy
+                              ? '操作进行中'
+                              : locked
+                                ? lockedHint
+                                : writeDisabled
+                                  ? '只读模式'
+                                  : '仅国内版',
+                          },
+                          {
+                            key: 'credits',
+                            label: '查询积分',
+                            onSelect: () => void runSingle(a, 'credits'),
+                            disabled: busy || locked,
+                            hint: busy ? '操作进行中' : locked ? lockedHint : undefined,
+                          },
+                          // 本地操作（别名 / 导出 / 删除）不受上游锁定影响，只受只读模式与文件存在性约束。
+                          {
+                            key: 'alias',
+                            label: '设置别名',
+                            onSelect: () => setAliasTarget(a),
+                            disabled: writeDisabled || !a.has_file,
+                            hint: writeDisabled ? '只读模式' : a.has_file ? '本地操作，不打上游' : '无本地凭证文件',
+                          },
+                          {
+                            key: 'export',
+                            label: '导出凭证',
+                            onSelect: () => setExportTarget(a),
+                            disabled: !a.has_file,
+                            hint: a.has_file ? '本地操作，不打上游' : '无本地凭证文件',
+                          },
+                          {
+                            key: 'reauth',
+                            label: '重新授权',
+                            onSelect: () => goReauth(a),
+                            disabled: writeDisabled,
+                            hint: writeDisabled ? '只读模式' : locked ? '恢复该账号的调用' : undefined,
+                          },
+                          {
+                            key: 'delete',
+                            label: '删除账号',
+                            onSelect: () => setDeleteTarget(a),
+                            danger: true,
+                            disabled: busy || writeDisabled,
+                            hint: '本地操作，需二次确认',
+                          },
+                        ]}
+                      />
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          </>
         )}
       </div>
 
@@ -541,6 +791,10 @@ export default function Accounts({ session }: { session: SessionInfo }) {
           onExport={(a) => {
             setDetailUid(null)
             setExportTarget(a)
+          }}
+          onReauth={(a) => {
+            setDetailUid(null)
+            goReauth(a)
           }}
         />
       )}
@@ -559,20 +813,22 @@ export default function Accounts({ session }: { session: SessionInfo }) {
           }}
           onSaved={(uid, next, msg) => {
             applyAlias(uid, next)
-            setNotice({ kind: 'ok', text: msg })
+            notify.ok(msg, { key: `alias:${uid}` })
           }}
         />
       )}
 
-      {exportTarget && (
-        <ExportDialog target={exportTarget} onClose={() => setExportTarget(null)} />
-      )}
+      {exportTarget && <ExportDialog target={exportTarget} onClose={() => setExportTarget(null)} />}
 
       {taskId && (
         <TaskProgress
           taskId={taskId}
           onClose={() => setTaskId(null)}
-          onFinished={() => void load(true)}
+          onFinished={(t) => {
+            void load(true)
+            if (t.failed > 0) notify.warn(`任务完成，${t.failed} 个账号失败`, { key: `task:${t.id}` })
+            else notify.ok('批量任务已完成', { key: `task:${t.id}` })
+          }}
         />
       )}
 
@@ -581,7 +837,7 @@ export default function Accounts({ session }: { session: SessionInfo }) {
           onClose={() => setShowImport(false)}
           onDone={(msg) => {
             setShowImport(false)
-            setNotice({ kind: 'ok', text: msg })
+            notify.ok(msg, { key: 'import' })
             void load(true)
           }}
         />
@@ -599,48 +855,104 @@ export default function Accounts({ session }: { session: SessionInfo }) {
           onConfirm={() => void doDelete()}
           message={
             <>
-              <p style={{ marginTop: 0 }}>
+              <p>
                 即将删除账号 <strong>{displayName(deleteTarget)}</strong>
                 <span className="mono text-faint"> ({deleteTarget.uid.slice(0, 8)})</span>
                 {deleteTarget.has_file ? (
                   <>
-                    ，并移除凭证文件
-                    <span className="mono"> {deleteTarget.file_name}</span>。
+                    ，并移除凭证文件 <span className="mono">{deleteTarget.file_name}</span>。
                   </>
                 ) : (
                   <>，该账号没有本地凭证文件，将从账号池中直接移除。</>
                 )}
               </p>
               <p>
-                该操作<strong className="text-danger">不可从上游恢复</strong>：删除后需要重新走 OAuth
-                登录才能找回该账号。删除后该账号会<strong>立即</strong>从账号池移出，无需重启。
+                该操作<strong className="text-danger">不可从上游恢复</strong>：删除后需要重新走 OAuth 登录才能找回该账号。
               </p>
             </>
           }
         />
       )}
-    </>
+
+      {batchPending && (
+        <ConfirmDialog
+          title={
+            batchPending.scope === 'all'
+              ? `确认${actionLabel(batchPending.kind)} · 全部账号`
+              : `确认${actionLabel(batchPending.kind)} · 已选账号`
+          }
+          confirmText={
+            batchPending.scope === 'all'
+              ? `对全部 ${batchPending.uids.length} 个账号执行`
+              : `对已选 ${batchPending.uids.length} 个账号执行`
+          }
+          busy={false}
+          onCancel={() => setBatchPending(null)}
+          onConfirm={() => {
+            const job = batchPending
+            setBatchPending(null)
+            void runBatch(job.kind, job.scope, job.uids)
+          }}
+          message={
+            batchPending.scope === 'all' ? (
+              <p>
+                将对<strong>全部 {batchPending.uids.length} 个账号</strong>依次执行
+                {actionLabel(batchPending.kind)}，账号之间会限速，可能持续较长时间。
+                <br />
+                这份名单是点击菜单时的快照；如果只想处理部分账号，请取消后先勾选它们。
+              </p>
+            ) : (
+              <p>
+                将对已选的 <strong>{batchPending.uids.length} 个账号</strong>依次执行
+                {actionLabel(batchPending.kind)}。
+              </p>
+            )
+          }
+        />
+      )}
+    </div>
   )
 }
 
-/** AccountDetail 账号详情弹窗：首载只读本地数据，实时积分需用户手动触发。 */
+const GROUP_LABEL: Record<AccountGroup, string> = {
+  healthy: '正常',
+  cooling: '冷却中',
+  blocked: '待重新授权',
+  other: '其他',
+}
+
+function actionLabel(kind: 'checkin' | 'refresh' | 'travel' | 'credits'): string {
+  switch (kind) {
+    case 'checkin':
+      return '签到'
+    case 'refresh':
+      return '刷新 Token'
+    case 'travel':
+      return '猫猫旅行'
+    default:
+      return '查询积分'
+  }
+}
+
+/** AccountDetail 账号详情抽屉：首载只读本地数据，实时积分需用户手动触发。 */
 function AccountDetail({
   uid,
   writeDisabled,
   onClose,
   onEditAlias,
   onExport,
+  onReauth,
 }: {
   uid: string
   writeDisabled: boolean
   onClose: () => void
   onEditAlias: (a: Account) => void
   onExport: (a: Account) => void
+  onReauth: (a: Account) => void
 }) {
   const [profile, setProfile] = useState<AccountProfile | null>(null)
   const [loading, setLoading] = useState(true)
   const [upstreamBusy, setUpstreamBusy] = useState(false)
-  /** upstreamState 记录「是否查过上游」以及这次查询的结果，用来区分成功 / 部分成功 / 失败。 */
   const [upstreamState, setUpstreamState] = useState<'idle' | 'ok' | 'partial' | 'failed'>('idle')
   const [upstreamProblem, setUpstreamProblem] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -669,16 +981,12 @@ function AccountDetail({
     }
   }, [uid])
 
-  /** loadUpstream 用户点「查询实时数据」时才访问上游，避免打开弹窗就打上游。 */
   const loadUpstream = async () => {
     setUpstreamBusy(true)
     setUpstreamProblem(null)
     try {
       const full = await api.account(uid)
-      // 200 也可能是降级结果：token 刷新失败，或某个子接口单独失败。
-      // 注意 buddy === null 是合法的「未领养」，不能当成缺失。
       if (full.upstream_error) {
-        // 刷新 token 失败时保留上一次已知的积分/猫档案，只更新账号本身，并明确报错。
         setProfile((prev) => (prev ? { ...prev, account: full.account ?? prev.account } : full))
         setUpstreamState('failed')
         setUpstreamProblem(full.upstream_error)
@@ -688,12 +996,10 @@ function AccountDetail({
       const missing: string[] = []
       if (full.credits_error || !full.credits) missing.push('积分')
       if (!full.travel_unsupported) {
-        // 国际版没有成长中心接口，属正常情况，不算失败。
         if (full.buddy_error || full.buddy === undefined) missing.push('猫档案')
         if (full.travel_error || full.travel === undefined) missing.push('旅行状态')
       }
 
-      // 用本次返回整体替换上游字段，避免上一次的 *_error 残留成假失败。
       setProfile({
         account: full.account,
         credits: full.credits,
@@ -721,14 +1027,53 @@ function AccountDetail({
   }
 
   const a = profile?.account
+  const s = a ? statusInfo(a) : null
+  const locked = Boolean(a && (a.reauth_required || a.status === 'reauth_required')) || s?.action === 'reauth'
 
   return (
-    <Modal title={`账号详情 · ${a ? displayName(a) : uid.slice(0, 8)}`} onClose={onClose} wide>
+    <Modal
+      title={`账号详情 · ${a ? displayName(a) : uid.slice(0, 8)}`}
+      onClose={onClose}
+      wide
+      variant="drawer"
+      footer={
+        <>
+          <button
+            type="button"
+            className="btn"
+            disabled={!a?.has_file}
+            onClick={() => a && onExport(a)}
+            title={a?.has_file ? '导出完整凭证 JSON，可在另一台用「导入凭证」恢复' : '该账号没有本地凭证文件，无可导出内容'}
+          >
+            导出凭证
+          </button>
+          <button type="button" className="btn" onClick={onClose}>
+            关闭
+          </button>
+        </>
+      }
+    >
       {loading && <Spinner label="正在读取本地凭证…" />}
       {error && <Alert kind="error">{error}</Alert>}
+      {s?.action === 'reauth' && a && (
+        <Alert kind="error" title="该账号已停止调用">
+          {s.hint || '上游已拒绝该账号的登录会话。'}
+          <div className="desc-inline">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => onReauth(a)}
+              disabled={writeDisabled}
+            >
+              用同一账号重新授权
+            </button>
+            <span className="text-faint"> 别名与本地设置会保留。</span>
+          </div>
+        </Alert>
+      )}
       {upstreamState === 'failed' && (
         <Alert kind="error">
-          上游实时数据查询失败{upstreamProblem ? `：${upstreamProblem}` : ''}。下面的本地信息仍然可用，可以重试。
+          上游实时数据查询失败{upstreamProblem ? `：${upstreamProblem}` : ''}。下面的本地信息仍然可用。
         </Alert>
       )}
       {upstreamState === 'partial' && (
@@ -736,57 +1081,68 @@ function AccountDetail({
           上游部分数据没取到（{upstreamProblem}）。展示的是缓存值或空状态，本地操作不受影响。
         </Alert>
       )}
-      {!loading && upstreamState === 'idle' && !upstreamBusy && (
+      {locked ? (
+        // 被上游锁定时查实时数据必然失败：不展示「查询/重新查询」入口，只保留本地信息与恢复动作。
         <div className="alert alert-info upstream-prompt">
-          <span>积分与猫档案来自上游实时接口，打开详情不会自动查询，下面的本地信息已经可用。</span>
-          <button className="btn btn-sm" onClick={() => void loadUpstream()}>
-            查询实时数据
-          </button>
+          <span>该账号正在等待重新授权，上游接口会拒绝查询。下面展示的是本地凭证与缓存数据。</span>
         </div>
-      )}
-      {upstreamBusy && (
-        <div className="text-faint" style={{ marginBottom: 10, fontSize: 12 }}>
-          <Spinner /> 正在向上游查询实时积分，本地信息已可查看。
-        </div>
-      )}
-      {upstreamState !== 'idle' && !upstreamBusy && (
-        <div className="upstream-prompt" style={{ marginBottom: 10 }}>
-          {upstreamState === 'ok' && <span className="hint text-faint">实时数据已更新。</span>}
-          <button className="btn btn-sm btn-ghost" onClick={() => void loadUpstream()}>
-            重新查询
-          </button>
-        </div>
+      ) : (
+        <>
+          {!loading && upstreamState === 'idle' && !upstreamBusy && (
+            <div className="alert alert-info upstream-prompt">
+              <span>积分与猫档案来自上游实时接口，打开详情不会自动查询，下面的本地信息已经可用。</span>
+              <button type="button" className="btn btn-sm" onClick={() => void loadUpstream()}>
+                查询实时数据
+              </button>
+            </div>
+          )}
+          {upstreamBusy && (
+            <div className="text-faint detail-loading">
+              <Spinner /> 正在向上游查询实时积分，本地信息已可查看。
+            </div>
+          )}
+          {upstreamState !== 'idle' && !upstreamBusy && (
+            <div className="upstream-prompt detail-retry">
+              {upstreamState === 'ok' && <span className="hint text-faint">实时数据已更新。</span>}
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => void loadUpstream()}>
+                重新查询
+              </button>
+            </div>
+          )}
+        </>
       )}
 
       {a && (
         <>
-          <div className="grid grid-stats" style={{ marginBottom: 16 }}>
-            <div className="stat">
-              <div className="stat-label">剩余积分</div>
-              <div className="stat-value small">
+          <div className="detail-stats">
+            <div className="detail-stat">
+              <div className="micro-label">剩余积分</div>
+              <div className="detail-value">
                 {profile?.credits ? fmtNum(profile.credits.remain) : fmtNum(a.live_credits ?? a.credits)}
               </div>
-              {profile?.credits && <div className="stat-sub">总量 {fmtNum(profile.credits.size)}</div>}
-              {!profile?.credits && !profile?.credits_error && (
-                <div className="stat-sub">
-                  {upstreamState === 'idle' ? '列表缓存值' : upstreamState === 'failed' ? '未查询到' : '上游未返回'}
-                </div>
-              )}
-              {profile?.credits_error && <div className="stat-sub text-danger">查询失败（显示缓存值）</div>}
+              <div className="detail-sub">
+                {profile?.credits
+                  ? `总量 ${fmtNum(profile.credits.size)}`
+                  : profile?.credits_error
+                    ? '查询失败（显示缓存值）'
+                    : upstreamState === 'idle'
+                      ? '列表缓存值'
+                      : '未查询到'}
+              </div>
             </div>
-            <div className="stat">
-              <div className="stat-label">累计成功</div>
-              <div className="stat-value small text-ok">{fmtNum(a.success_count)}</div>
-              <div className="stat-sub">失败 {fmtNum(a.err_total)}</div>
+            <div className="detail-stat">
+              <div className="micro-label">累计成功</div>
+              <div className="detail-value text-ok">{fmtNum(a.success_count)}</div>
+              <div className="detail-sub">失败 {fmtNum(a.err_total)}</div>
             </div>
-            <div className="stat">
-              <div className="stat-label">在途请求</div>
-              <div className="stat-value small">{a.in_flight}</div>
-              <div className="stat-sub">熔断计数 {a.breaker_fails}</div>
+            <div className="detail-stat">
+              <div className="micro-label">在途请求</div>
+              <div className="detail-value">{a.in_flight}</div>
+              <div className="detail-sub">熔断计数 {a.breaker_fails}</div>
             </div>
-            <div className="stat">
-              <div className="stat-label">猫猫旅行</div>
-              <div className="stat-value small" style={{ fontSize: 15 }}>
+            <div className="detail-stat">
+              <div className="micro-label">猫猫旅行</div>
+              <div className="detail-value detail-value-sm">
                 {upstreamState === 'idle'
                   ? '未查询'
                   : profile?.travel_unsupported
@@ -799,16 +1155,12 @@ function AccountDetail({
                           ? '未领养'
                           : '未取到'}
               </div>
-              <div className="stat-sub">
+              <div className="detail-sub">
                 {profile?.travel
                   ? `状态 ${profile.travel.state}${profile.travel.daily_limit_reached ? '（今日已派出）' : ''}`
-                  : profile?.travel_error
-                    ? '旅行状态查询失败'
-                    : profile?.travel_unsupported
-                      ? '无成长中心接口'
-                      : upstreamState === 'idle'
-                        ? '未查询'
-                        : '—'}
+                  : profile?.travel_unsupported
+                    ? '无成长中心接口'
+                    : '—'}
               </div>
             </div>
           </div>
@@ -818,22 +1170,14 @@ function AccountDetail({
             <dd className="mono">{a.uid}</dd>
             <dt>别名</dt>
             <dd>
-              {a.alias ? (
-                <span>{a.alias}</span>
-              ) : (
-                <span className="text-faint">未设置（默认显示上游昵称）</span>
-              )}{' '}
+              {a.alias ? <span>{a.alias}</span> : <span className="text-faint">未设置（显示上游昵称）</span>}{' '}
               <button
-                className="btn btn-ghost btn-sm"
-                style={{ padding: '0 4px', color: 'var(--accent)' }}
+                type="button"
+                className="btn btn-ghost btn-sm inline-action"
                 onClick={() => onEditAlias(a)}
                 disabled={writeDisabled || !a.has_file}
                 title={
-                  writeDisabled
-                    ? '只读模式，无法修改别名'
-                    : a.has_file
-                      ? '编辑本地别名'
-                      : '该账号没有本地凭证文件，无法保存别名'
+                  writeDisabled ? '只读模式，无法修改别名' : a.has_file ? '编辑本地别名' : '该账号没有本地凭证文件，无法保存别名'
                 }
               >
                 修改
@@ -850,19 +1194,25 @@ function AccountDetail({
             <dt>Token 过期</dt>
             <dd>{fmtTime(a.expires_at)}</dd>
             <dt>Refresh Token</dt>
-            <dd>{a.has_refresh_token ? '✅ 存在' : '❌ 缺失（无法刷新，需重登）'}</dd>
+            <dd>{a.has_refresh_token ? '存在' : '缺失（无法自动续期，需重新授权）'}</dd>
             <dt>网关状态</dt>
             <dd>
-              <Badge cls={statusBadge(a.status).cls}>{statusBadge(a.status).text}</Badge>
-              {a.reason && <span className="text-faint"> · {a.reason}</span>}
+              <StatusBadge account={a} />
+              {a.reason && <span className="text-faint"> · {s?.hint || a.reason}</span>}
             </dd>
+            {a.reauth_required && (
+              <>
+                <dt>授权失效</dt>
+                <dd>
+                  {a.auth_error_code ? <span className="mono">错误码 {a.auth_error_code}</span> : '上游拒绝会话'}
+                  {a.auth_error_at && <span className="text-faint"> · {fmtISO(a.auth_error_at)}</span>}
+                </dd>
+              </>
+            )}
             {a.cooling && (
               <>
-                <dt>冷却类型</dt>
-                <dd>
-                  {coolKindText(a.cool_kind)} · 剩余 {fmtDuration(a.cool_remaining_sec)}
-                  {a.soft_streak ? ` · 连续软限流 ${a.soft_streak} 次` : ''}
-                </dd>
+                <dt>冷却剩余</dt>
+                <dd>{a.cool_remaining_sec ? fmtCountdown(a.cool_remaining_sec) : '—'}</dd>
                 <dt>冷却截止</dt>
                 <dd>{fmtISO(a.breaker_until) !== '—' ? fmtISO(a.breaker_until) : fmtTime(a.expires_at)}</dd>
               </>
@@ -874,24 +1224,6 @@ function AccountDetail({
           </dl>
         </>
       )}
-
-      <div className="modal-foot">
-        <button
-          className="btn"
-          disabled={!a?.has_file}
-          onClick={() => a && onExport(a)}
-          title={
-            a?.has_file
-              ? '导出完整凭证 JSON，可在另一台用「导入凭证」恢复'
-              : '该账号没有本地凭证文件，无可导出内容'
-          }
-        >
-          导出凭证
-        </button>
-        <button className="btn" onClick={onClose}>
-          关闭
-        </button>
-      </div>
     </Modal>
   )
 }
@@ -967,13 +1299,15 @@ function AliasDialog({
   return (
     <Modal
       title="设置账号别名"
-      onClose={busy ? () => {} : onClose}
+      onClose={onClose}
+      dismissable={!busy}
       footer={
         <>
-          <button className="btn" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
             {done ? '完成' : '取消'}
           </button>
           <button
+            type="button"
             className="btn btn-primary"
             onClick={() => void submit()}
             disabled={busy || writeDisabled || !value.trim() || value.trim() === saved}
@@ -1016,7 +1350,7 @@ function AliasDialog({
           placeholder={`给 ${displayName(target)} 起个本地名字`}
         />
         <div className="desc" id="alias-hint">
-          别名只写在这台机器的凭证文件里，刷新 token 不会被上游昵称覆盖；搜索框可以直接搜别名。
+          别名只写在这台机器的凭证文件里，刷新 token 与重新授权都不会被上游昵称覆盖；搜索框可以直接搜别名。
         </div>
       </div>
       <div className="muted-box">
@@ -1024,8 +1358,9 @@ function AliasDialog({
         <div>上游昵称：{target.nickname || '—'}</div>
         <div>当前别名：{saved || '（未设置）'}</div>
       </div>
-      <div className="page-actions" style={{ marginTop: 12 }}>
+      <div className="page-actions alias-footer">
         <button
+          type="button"
           className="btn btn-sm"
           onClick={() => void clear()}
           disabled={busy || writeDisabled || !saved}
@@ -1040,13 +1375,7 @@ function AliasDialog({
 }
 
 /** ExportDialog 导出确认：先说明凭证敏感性，再让用户选择下载。 */
-function ExportDialog({
-  target,
-  onClose,
-}: {
-  target: Account
-  onClose: () => void
-}) {
+function ExportDialog({ target, onClose }: { target: Account; onClose: () => void }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [done, setDone] = useState<string | null>(null)
@@ -1072,7 +1401,7 @@ function ExportDialog({
       link.click()
       link.remove()
       // 稍后释放，避免部分浏览器在点击后立刻取不到 blob。
-      setTimeout(() => URL.revokeObjectURL(href), 1000)
+      window.setTimeout(() => URL.revokeObjectURL(href), 1000)
       setDone(res.file_name || `workbuddy-${target.uid}.json`)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '导出失败')
@@ -1084,13 +1413,19 @@ function ExportDialog({
   return (
     <Modal
       title="导出账号凭证"
-      onClose={busy ? () => {} : onClose}
+      onClose={onClose}
+      dismissable={!busy}
       footer={
         <>
-          <button className="btn" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
             {done ? '完成' : '取消'}
           </button>
-          <button className="btn btn-primary" onClick={() => void download()} disabled={busy || !target.has_file}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => void download()}
+            disabled={busy || !target.has_file}
+          >
             {busy ? <Spinner /> : null}
             {done ? '再次下载' : '下载 JSON'}
           </button>
@@ -1114,23 +1449,13 @@ function ExportDialog({
         <dt>Refresh Token</dt>
         <dd>{target.has_refresh_token ? '包含（可在新机器自动续期）' : '不含（过期后需重新登录）'}</dd>
       </dl>
-      {!target.has_file && (
-        <div className="desc text-danger" style={{ marginTop: 10 }}>
-          该账号没有本地凭证文件，无法导出。
-        </div>
-      )}
+      {!target.has_file && <div className="desc text-danger">该账号没有本地凭证文件，无法导出。</div>}
     </Modal>
   )
 }
 
 /** ImportDialog 导入凭证：可直接选本地 JSON 文件，也可以粘贴。 */
-function ImportDialog({
-  onClose,
-  onDone,
-}: {
-  onClose: () => void
-  onDone: (msg: string) => void
-}) {
+function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone: (msg: string) => void }) {
   const [raw, setRaw] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -1139,14 +1464,12 @@ function ImportDialog({
   const [fromFile, setFromFile] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
 
-  /** pickFile 读取用户选择的本机 JSON，填入文本框，让用户可以先核对再导入。 */
   const pickFile = async (file: File | undefined) => {
     if (!file) return
     setError(null)
     setFileNote(null)
     setFileName(file.name)
     if (file.size > 256 * 1024) {
-      // 选错文件时清掉上次从文件读进来的内容，避免用户误导入旧文件。
       if (fromFile) setRaw('')
       setFromFile(false)
       setError('文件太大（超过 256 KB），看起来不像单个账号的凭证文件')
@@ -1165,7 +1488,6 @@ function ImportDialog({
       setFromFile(true)
       setFileNote(`已读取 ${file.name}，确认内容无误后点「导入」。`)
     } catch {
-      // 读失败只清掉「之前从文件读进来的」内容，不毁掉用户手输的文本。
       if (fromFile) setRaw('')
       setFromFile(false)
       setError(`${file.name} 不是合法的 JSON，请检查文件是否完整`)
@@ -1189,14 +1511,15 @@ function ImportDialog({
   return (
     <Modal
       title="导入账号凭证"
-      onClose={busy ? () => {} : onClose}
+      onClose={onClose}
       wide
+      dismissable={!busy}
       footer={
         <>
-          <button className="btn" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
             取消
           </button>
-          <button className="btn btn-primary" onClick={() => void submit()} disabled={busy || !raw.trim()}>
+          <button type="button" className="btn btn-primary" onClick={() => void submit()} disabled={busy || !raw.trim()}>
             {busy ? <Spinner /> : null}
             导入
           </button>
@@ -1216,13 +1539,11 @@ function ImportDialog({
           disabled={busy}
           onChange={(e) => {
             void pickFile(e.target.files?.[0])
-            // 清空 value，方便重复选择同一个文件
             e.target.value = ''
           }}
         />
         <div className="desc">
-          选择从另一台机器用「导出凭证」下载的文件，或 auths/workbuddy-*.json。读取后内容会填到下面的输入框，
-          可以先核对再导入。
+          选择从另一台机器用「导出凭证」下载的文件，或 auths/workbuddy-*.json。读取后内容会填到下面的输入框，可以先核对再导入。
           {fileName && <span className="mono"> 已选：{fileName}</span>}
         </div>
       </div>
@@ -1236,12 +1557,11 @@ function ImportDialog({
           onChange={(e) => {
             setRaw(e.target.value)
             setFileNote(null)
-            // 手动改过内容后，就不再把它当作「来自文件」的内容。
             setFromFile(false)
           }}
           placeholder={`支持两种格式：
 
-1) workbuddy2api / 插件的嵌套格式（推荐，直接 cat auths/workbuddy-*.json 的内容）：
+1) workbuddy2api / 插件的嵌套格式（推荐）：
 {
   "account": { "uid": "...", "enterpriseId": "", "nickname": "..." },
   "auth": { "accessToken": "...", "refreshToken": "...", "expiresAt": 1794289203, "domain": "copilot.tencent.com" }
@@ -1252,8 +1572,7 @@ function ImportDialog({
         />
       </div>
       <div className="desc">
-        导入后立即写入并热加载到账号池，<strong>无需重启</strong>。若无 refreshToken，该账号在 token
-        过期后必须重新登录。凭证等同登录态，导入完成后请把原文件妥善保存或删除。
+        导入后立即写入并热加载到账号池，<strong>无需重启</strong>。若无 refreshToken，该账号在 token 过期后必须重新登录。
       </div>
     </Modal>
   )

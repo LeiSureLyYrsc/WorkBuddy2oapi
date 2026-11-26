@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from wb2api.chat_service import NoHealthyAccount, chat_non_stream, open_stream_session
 from wb2api.deps import SESSION_COOKIE, SessionStore, StateDep, require_session
 from wb2api.oauth import normalize_region
+from wb2api.models import ReauthRequiredError
 from wb2api.ops import DangerousDisabledError, ReadOnlyError, Service
 from wb2api.fsutil import atomic_write_text
 from wb2api.routers.openai_api import models as get_openai_models
@@ -49,6 +50,16 @@ def handle_error(err: Exception) -> JSONResponse:
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,
             content={"error": str(err), "code": "dangerous_ops_disabled"},
+        )
+    if isinstance(err, ReauthRequiredError):
+        # 凭证失效锁定：让前端据此引导「重新授权」，而不是当成普通禁用。
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "error": str(err),
+                "code": "account_reauth_required",
+                **({"uid": err.uid} if err.uid else {}),
+            },
         )
     msg = str(err)
     if "不存在" in msg or isinstance(err, (FileNotFoundError, KeyError)):
@@ -332,6 +343,21 @@ async def sync_accounts(state: StateDep) -> Any:
     svc = Service(state)
     try:
         return svc.sync_accounts()
+    except Exception as e:
+        return handle_error(e)
+
+
+@router.post("/accounts/{uid}/reauth", dependencies=[Depends(require_session)])
+async def account_reauth(uid: str, state: StateDep) -> Any:
+    """为既有账号发起重新授权（同 UID/同区域替换凭证，保留原文件与别名）。
+
+    无请求体；返回标准 LoginSession，附带 ``target_uid`` 供前端绑定。
+    之后沿用 ``POST /api/login/{id}/poll`` 与 ``/cancel``。
+    """
+    svc = Service(state)
+    try:
+        sess = await svc.start_reauth(uid)
+        return sess.to_dict()
     except Exception as e:
         return handle_error(e)
 

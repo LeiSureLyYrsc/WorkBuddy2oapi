@@ -6,6 +6,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError } from '../api'
 import type { ConfigMeta, SessionInfo } from '../types'
 import { Alert, ConfirmDialog, fmtISO, Spinner } from '../ui'
+import { useNotify } from '../notify'
 
 type Doc = Record<string, unknown>
 
@@ -82,7 +83,7 @@ export default function ConfigPage({ session }: { session: SessionInfo }) {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const notify = useNotify()
   const [tab, setTab] = useState<'form' | 'json'>('form')
   const [jsonText, setJsonText] = useState('')
   const [jsonError, setJsonError] = useState<string | null>(null)
@@ -126,16 +127,17 @@ export default function ConfigPage({ session }: { session: SessionInfo }) {
   const saveForm = async () => {
     if (!doc) return
     setSaving(true)
-    setNotice(null)
     try {
       const res = await api.saveConfig(doc)
-      setNotice(res.message)
+      notify.ok(res.message, { key: 'config-save', detail: '已热加载生效；仅 listen 变更需重启' })
       setError(null)
       // 保存后重新读取：首次保存会生成备份文件，meta 里的 backup_path 随之出现
       //（「恢复备份」按钮依赖它）；顺带同步文件修改时间。
       await reloadMeta()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '保存失败')
+      const msg = err instanceof ApiError ? err.message : '保存失败'
+      setError(msg)
+      notify.error(msg, { key: 'config-save' })
     } finally {
       setSaving(false)
     }
@@ -169,14 +171,15 @@ export default function ConfigPage({ session }: { session: SessionInfo }) {
       return
     }
     setSaving(true)
-    setNotice(null)
     try {
       const res = await api.saveConfig(parsed)
-      setNotice(res.message)
+      notify.ok(res.message, { key: 'config-save', detail: 'JSON 源码已保存' })
       setError(null)
       await reloadMeta()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '保存失败')
+      const msg = err instanceof ApiError ? err.message : '保存失败'
+      setError(msg)
+      notify.error(msg, { key: 'config-save' })
     } finally {
       setSaving(false)
     }
@@ -187,10 +190,12 @@ export default function ConfigPage({ session }: { session: SessionInfo }) {
     try {
       const res = await api.resetConfig()
       setConfirmReset(false)
-      setNotice(res.message)
+      notify.ok(res.message, { key: 'config-reset' })
       await load()
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '恢复失败')
+      const msg = err instanceof ApiError ? err.message : '恢复失败'
+      setError(msg)
+      notify.error(msg, { key: 'config-reset' })
     } finally {
       setResetting(false)
     }
@@ -256,11 +261,6 @@ export default function ConfigPage({ session }: { session: SessionInfo }) {
       </div>
 
       {writeDisabled && <Alert kind="warn">服务端已开启只读模式，配置无法保存。</Alert>}
-      {notice && (
-        <Alert kind="ok" onClose={() => setNotice(null)}>
-          {notice}
-        </Alert>
-      )}
       {error && (
         <Alert kind="error" onClose={() => setError(null)}>
           {error}

@@ -144,11 +144,19 @@ class AccountStore:
         return accounts, warnings
 
     def get(self, uid: str) -> Account:
-        """按 uid 读取单个账号；不存在抛出 FileNotFoundError。"""
+        """按 uid 读取单个账号；不存在抛出 FileNotFoundError。
+
+        规范文件名是 ``workbuddy-<uid>.json``，但外部拷贝/手工重命名的文件
+        （如 ``workbuddy-local-name.json``）同样会在控制台展示。这里按内容回退
+        定位，保证这类账号的读写（别名、刷新、重新授权）都落在**原文件**上。
+        """
         path = self.path_for(uid)
         file_path = Path(path)
         if not file_path.exists():
-            raise FileNotFoundError(f"凭证文件不存在: {path}")
+            scanned = self.path_by_uid(uid)
+            if scanned is None:
+                raise FileNotFoundError(f"凭证文件不存在: {path}")
+            file_path = Path(scanned)
 
         raw = file_path.read_bytes()
         acct = parse(raw)
@@ -158,7 +166,9 @@ class AccountStore:
     def save(self, account: Account) -> None:
         """原子写回账号凭证（嵌套形，0600 权限）。
 
-        accessToken 为空或 uid 非法时拒绝写入。
+        accessToken 为空或 uid 非法时拒绝写入。若目标文件已存在，其内容里的
+        uid 必须与本账号一致：绝不允许一次刷新/导入把别的账号的凭证覆盖到
+        另一个账号的文件上（那是不可逆的凭证串号）。
         """
         if not account.access_token or not account.access_token.strip():
             raise ValueError("拒绝写入：accessToken 为空")
@@ -186,6 +196,17 @@ class AccountStore:
 
         target = Path(path)
         with self._lock:
+            # 归属校验与写入同临界区：避免校验后、写盘前被并发替换。
+            if target.exists():
+                try:
+                    existing = parse(target.read_bytes())
+                except Exception as e:  # noqa: BLE001
+                    raise ValueError(f"拒绝写入：现有凭证文件无法解析（{target.name}）: {e}") from e
+                if existing.uid and existing.uid != account.uid:
+                    raise ValueError(
+                        f"拒绝写入：{target.name} 属于另一个账号（{existing.uid[:8]}…），"
+                        "不能覆盖为当前账号的凭证"
+                    )
             atomic_write_text(target, raw, mode=0o600)
 
     def path_by_uid(self, uid: str) -> str | None:

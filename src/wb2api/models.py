@@ -17,6 +17,22 @@ def normalize_token_expiry(value: Any) -> int:
     return expires_at // 1000 if expires_at >= 100_000_000_000 else expires_at
 
 
+# 凭证失效锁定：对外展示与接口错误统一使用的人话文案（绝不拼接上游原文/凭证）。
+REAUTH_REQUIRED_REASON = "登录凭证已失效，需要重新授权"
+REAUTH_REQUIRED_MESSAGE = "账号凭证已失效，需要重新授权"
+REAUTH_REQUIRED_CODE = "account_reauth_required"
+
+
+class ReauthRequiredError(Exception):
+    """账号凭证失效锁定：必须先重新授权才能继续操作。"""
+
+    code = REAUTH_REQUIRED_CODE
+
+    def __init__(self, uid: str = "", message: str = REAUTH_REQUIRED_MESSAGE) -> None:
+        super().__init__(message)
+        self.uid = uid
+
+
 @dataclass
 class Account:
     """归一化账号凭证（来源：插件 OAuth 嵌套形 / 手写扁平形）。"""
@@ -71,6 +87,11 @@ class AccountStatus:
     soft_rate_model: str = ""
     disabled: bool = False
     disabled_reason: str = ""
+    # 凭证失效（401/12153/refresh 被拒）专用标记：与普通 disabled 共用禁用位，
+    # 但额外给出稳定错误码与时间戳，供控制台直接引导重新授权。
+    reauth_required: bool = False
+    auth_error_code: str = ""
+    auth_error_at: str = ""
     success_count: int = 0
     err_total: int = 0
     last_success: str = ""
@@ -88,6 +109,8 @@ class AccountStatus:
             "in_flight": self.in_flight,
             "breaker_fails": self.breaker_fails,
         }
+        if self.reauth_required:
+            out["reauth_required"] = True
         # 可选字段：沿用旧网关的 omitempty 语义，避免前端出现空字段噪音。
         optional = {
             "nickname": self.nickname,
@@ -99,6 +122,8 @@ class AccountStatus:
             "last_success": self.last_success,
             "last_err": self.last_err,
             "breaker_until": self.breaker_until,
+            "auth_error_code": self.auth_error_code,
+            "auth_error_at": self.auth_error_at,
         }
         for k, v in optional.items():
             if v:
@@ -201,6 +226,8 @@ class LoginSession:
     saved: bool = False
     file: str = ""
     restart: str = ""
+    # 重新授权目标账号：让控制台把这次登录会话绑回原账号（同 UID/区域身份校验）。
+    target_uid: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -222,6 +249,8 @@ class LoginSession:
             d["file"] = self.file
         if self.restart:
             d["restart"] = self.restart
+        if self.target_uid:
+            d["target_uid"] = self.target_uid
         return d
 
 
