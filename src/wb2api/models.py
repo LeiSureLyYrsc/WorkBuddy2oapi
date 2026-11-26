@@ -11,6 +11,12 @@ from typing import Any, Literal
 # ---------------------------------------------------------------------------
 
 
+def normalize_token_expiry(value: Any) -> int:
+    """插件凭证可使用 Unix 毫秒；网关内部和落盘统一用秒。"""
+    expires_at = int(value or 0)
+    return expires_at // 1000 if expires_at >= 100_000_000_000 else expires_at
+
+
 @dataclass
 class Account:
     """归一化账号凭证（来源：插件 OAuth 嵌套形 / 手写扁平形）。"""
@@ -254,4 +260,3 @@ def split_region_prefix(model: str) -> tuple[str, str]:
     if lower.startswith("global:"):
         return "global", model[7:]
     return "", model
-

@@ -36,6 +36,8 @@ class LoginManager:
         self._lock = threading.RLock()
         self._sessions: dict[str, LoginSession] = {}
         self._accounts: dict[str, Account] = {}
+        self._cn_tokens: dict[str, Account] = {}  # 已换票、尚未拿到账号资料的会话
+        self._polling_cn: set[str] = set()
         self._states: dict[str, str] = {}
         self._created_times: dict[str, float] = {}
         self._updated_times: dict[str, float] = {}
@@ -75,52 +77,61 @@ class LoginManager:
             sess = self._sessions.get(id)
             if not sess:
                 raise ValueError("登录会话不存在或已过期")
-            if sess.status in ("success", "error", "cancelled", "expired"):
+            self._expire_locked(sess, time.time())
+            if sess.status != "pending" or id in self._polling_cn:
                 return dataclasses.replace(sess)
 
-            created_t = self._created_times.get(id, 0.0)
-            if time.time() - created_t > self.ttl_seconds:
-                sess.status = "expired"
-                sess.message = "登录会话已超时（15 分钟），请重新发起登录"
-                sess.updated_at = now_iso()
-                self._updated_times[id] = time.time()
-                return dataclasses.replace(sess)
-
-            state = self._states.get(id, "")
+            state = self._states[id]
             region = sess.region
+            token = self._cn_tokens.get(id)
+            if region == "cn":
+                self._polling_cn.add(id)
 
         try:
-            acct = await self.upstream.poll_login(region, state)
+            if region == "cn":
+                if token is None:
+                    token = await self.upstream.poll_login_token(region, state)
+                    if token is not None:
+                        with self._lock:
+                            self._expire_locked(sess, time.time())
+                            if sess.status != "pending":
+                                return dataclasses.replace(sess)
+                            self._cn_tokens[id] = token
+                acct = await self.upstream.finish_login(token) if token is not None else None
+            else:
+                acct = await self.upstream.poll_login(region, state)
+
+            with self._lock:
+                self._expire_locked(sess, time.time())
+                if sess.status != "pending":
+                    return dataclasses.replace(sess)
+                sess.updated_at = now_iso()
+                self._updated_times[id] = time.time()
+                if acct is None:
+                    sess.message = "已授权，等待账号信息…" if token else "等待授权完成…（请在浏览器中完成登录）"
+                    return dataclasses.replace(sess)
+
+                sess.uid = acct.uid
+                sess.nickname = acct.nickname
+                sess.status = "success"
+                sess.message = "登录成功，正在保存凭证…"
+                self._cn_tokens.pop(id, None)
+                self._accounts[id] = acct
+                return dataclasses.replace(sess)
         except Exception as e:
             with self._lock:
-                sess = self._sessions.get(id)
-                if sess:
+                self._expire_locked(sess, time.time())
+                if sess.status == "pending":
                     sess.status = "error"
                     sess.message = str(e)
                     sess.updated_at = now_iso()
                     self._updated_times[id] = time.time()
-                    return dataclasses.replace(sess)
-                raise ValueError("登录会话不存在或已过期")
-
-        with self._lock:
-            sess = self._sessions.get(id)
-            if not sess:
-                raise ValueError("登录会话不存在或已过期")
-
-            now_str = now_iso()
-            sess.updated_at = now_str
-            self._updated_times[id] = time.time()
-
-            if acct is None:
-                sess.message = "等待授权完成…（请在浏览器中完成登录）"
+                self._cn_tokens.pop(id, None)
                 return dataclasses.replace(sess)
-
-            sess.uid = acct.uid
-            sess.nickname = acct.nickname
-            sess.status = "success"
-            sess.message = "登录成功，正在保存凭证…"
-            self._accounts[id] = acct
-            return dataclasses.replace(sess)
+        finally:
+            if region == "cn":
+                with self._lock:
+                    self._polling_cn.discard(id)
 
     def take_account(self, id: str) -> Account | None:
         """取出并清除暂存的凭证（保证凭证仅被落盘一次）。"""
@@ -134,12 +145,7 @@ class LoginManager:
             if not sess:
                 raise ValueError("登录会话不存在或已过期")
 
-            if sess.status == "pending" and time.time() - self._created_times.get(id, 0.0) > self.ttl_seconds:
-                sess.status = "expired"
-                sess.message = "登录会话已超时（15 分钟），请重新发起登录"
-                sess.updated_at = now_iso()
-                self._updated_times[id] = time.time()
-
+            self._expire_locked(sess, time.time())
             return dataclasses.replace(sess)
 
     def cancel(self, id: str) -> LoginSession:
@@ -154,6 +160,7 @@ class LoginManager:
                 sess.message = "已取消登录"
                 sess.updated_at = now_iso()
                 self._updated_times[id] = time.time()
+                self._cn_tokens.pop(id, None)
 
             if self._active_id == id:
                 self._active_id = ""
@@ -166,9 +173,10 @@ class LoginManager:
             if not self._active_id:
                 return None
             sess = self._sessions.get(self._active_id)
-            if not sess or sess.status != "pending":
+            if not sess:
                 return None
-            return dataclasses.replace(sess)
+            self._expire_locked(sess, time.time())
+            return dataclasses.replace(sess) if sess.status == "pending" else None
 
     def mark_saved(self, id: str, file: str, restart: str) -> None:
         """标记凭证已成功落盘与服务重启结果。"""
@@ -183,10 +191,19 @@ class LoginManager:
             if self._active_id == id:
                 self._active_id = ""
 
+    def _expire_locked(self, sess: LoginSession, now: float) -> None:
+        if sess.status == "pending" and now - self._created_times[sess.id] > self.ttl_seconds:
+            sess.status = "expired"
+            sess.message = "登录会话已超时，请重新发起登录"
+            sess.updated_at = now_iso()
+            self._updated_times[sess.id] = now
+            self._cn_tokens.pop(sess.id, None)
+
     def _gc_locked(self, now: float) -> None:
         """清理已终结且超时超过 TTL 的老会话（必须持锁调用）。"""
         to_delete: list[str] = []
         for sid, sess in self._sessions.items():
+            self._expire_locked(sess, now)
             if sess.status == "pending":
                 continue
             updated_t = self._updated_times.get(sid, 0.0)

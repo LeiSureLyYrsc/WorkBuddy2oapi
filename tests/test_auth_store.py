@@ -79,6 +79,14 @@ def test_parse_flat() -> None:
     assert acct.domain == "test.workbuddy.ai"
 
 
+@pytest.mark.parametrize("nested", [True, False])
+def test_import_cli_millisecond_token_expiry(nested: bool) -> None:
+    identity = {"uid": "cn-user"}
+    auth = {"accessToken": "fixture", "expiresAt": 2_000_000_000_456, "domain": "copilot.tencent.com"}
+    data = {"account": identity, "auth": auth} if nested else {**identity, **auth}
+    assert parse(json.dumps(data)).expires_at == 2_000_000_000
+
+
 def test_parse_empty_and_missing_token() -> None:
     with pytest.raises(ValueError, match="空凭证文件"):
         parse(b"")

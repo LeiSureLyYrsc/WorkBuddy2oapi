@@ -41,7 +41,12 @@ def _merge_tool_call_delta(merged: dict[str, Any], delta: dict[str, Any]) -> Non
         mf["arguments"] = (prev + args) if isinstance(prev, str) and prev else args
 
 
-async def aggregate(lines: AsyncIterator[str], echo_model: str = "") -> dict[str, Any]:
+def _reasoning_text(delta: dict[str, Any], *, cn: bool) -> Any:
+    value = delta.get("reasoning_content")
+    return delta.get("reasoning") if cn and not value else value
+
+
+async def aggregate(lines: AsyncIterator[str], echo_model: str = "", *, cn: bool = False) -> dict[str, Any]:
     """读取完整 SSE 行流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 
     空流（无有效数据事件）抛 ValueError，由上层映射为 502 upstream_parse。
@@ -61,9 +66,9 @@ async def aggregate(lines: AsyncIterator[str], echo_model: str = "") -> dict[str
 
     async for line in lines:
         line = line.rstrip("\r\n")
-        if not line.startswith("data: "):
+        if not line.startswith("data:" if cn else "data: "):
             continue
-        payload = line[len("data: ") :]
+        payload = line[5:].strip() if cn else line[6:]
         if payload == "[DONE]":
             break
         try:
@@ -103,7 +108,7 @@ async def aggregate(lines: AsyncIterator[str], echo_model: str = "") -> dict[str
                 if isinstance(txt, str):
                     content_parts.append(txt)
                     got_any_content = True
-                rc = delta.get("reasoning_content")
+                rc = _reasoning_text(delta, cn=cn)
                 if isinstance(rc, str):
                     reasoning_parts.append(rc)
                 tcs = delta.get("tool_calls")
@@ -162,7 +167,7 @@ async def aggregate(lines: AsyncIterator[str], echo_model: str = "") -> dict[str
     return resp
 
 
-def normalize_frame(obj: dict[str, Any], echo_model: str = "") -> dict[str, Any]:
+def normalize_frame(obj: dict[str, Any], echo_model: str = "", *, cn: bool = False) -> dict[str, Any]:
     """按 OpenAI 流式规范白名单重建帧，剔除上游噪声。"""
     out: dict[str, Any] = {}
     for k in ("id", "object", "created", "model", "system_fingerprint", "service_tier"):
@@ -185,10 +190,13 @@ def normalize_frame(obj: dict[str, Any], echo_model: str = "") -> dict[str, Any]
             delta: dict[str, Any] = {}
             d = ci.get("delta")
             if isinstance(d, dict):
-                for key in ("role", "content", "reasoning_content", "refusal"):
+                for key in ("role", "content", "refusal"):
                     v = d.get(key)
                     if isinstance(v, str) and v:
                         delta[key] = v
+                reasoning = _reasoning_text(d, cn=cn)
+                if isinstance(reasoning, str) and reasoning:
+                    delta["reasoning_content"] = reasoning
                 tcs = d.get("tool_calls")
                 if isinstance(tcs, list) and tcs:
                     delta["tool_calls"] = tcs

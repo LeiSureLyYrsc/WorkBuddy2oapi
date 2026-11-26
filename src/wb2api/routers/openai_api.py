@@ -33,6 +33,7 @@ from wb2api.chat_service import (
     chat_non_stream,
     open_stream_session,
 )
+from wb2api.cn_catalog import CN_CLI_MODELS
 from wb2api.deps import StateDep, require_api_key
 from wb2api.models import Account
 from wb2api.upstream import ModelInfo, ResourcePackage
@@ -68,30 +69,17 @@ STATIC_MODELS: list[dict[str, Any]] = [
     {"id": "deepseek-v4-flash", "object": "model", "created": 1753600000, "owned_by": "workbuddy", "context_length": 131072},
 ]
 
-DOMESTIC_MODEL_IDS = {
-    "hy4-preview",
-    "hy3",
-    "hy3-preview",
-    "hy3-preview-agent",
-    "glm-5.3",
-    "glm-5.2",
-    "glm-5.1",
-    "glm-5v-turbo",
-    "kimi-k3",
-    "kimi-k2.7",
-    "minimax-m3",
-    "deepseek-v4-pro",
-    "deepseek-v4-flash",
-}
-
-
 def _prefix_models(models: list[dict[str, Any]], prefix: str) -> list[dict[str, Any]]:
     return [{**m, "id": f"{prefix}:{m['id']}"} for m in models]
 
 
-CN_STATIC: list[dict[str, Any]] = _prefix_models(
-    [m for m in STATIC_MODELS if m["id"] in DOMESTIC_MODEL_IDS], "cn"
-)
+CN_STATIC: list[dict[str, Any]] = [
+    {
+        "id": f"cn:{mid}", "object": "model", "created": 1753600000, "owned_by": "workbuddy",
+        "context_length": ctx, "max_output_tokens": out,
+    }
+    for mid, ctx, out, _ in CN_CLI_MODELS
+]
 GLOBAL_STATIC: list[dict[str, Any]] = _prefix_models(STATIC_MODELS, "global")
 
 
@@ -297,35 +285,45 @@ _models_lock = asyncio.Lock()
 _cached_models: dict[str, list[ModelInfo]] = {"cn": [], "global": []}
 _models_fetched_at: dict[str, float] = {"cn": 0.0, "global": 0.0}
 _models_last_fail: dict[str, float] = {"cn": 0.0, "global": 0.0}
+_cn_catalog_owner: tuple[object, str, str] | None = None
 
 DYNAMIC_MODELS_TTL = 3600.0  # 1 小时
 MODELS_FAIL_COOLDOWN = 300.0  # 5 分钟
 
 
-async def _fetch_dynamic_models_for_region(state: AppState, region: str) -> list[ModelInfo]:
-    """从指定区域 (cn / global) 的健康账号拉取模型列表，拉取失败进入负缓存。"""
-    global _cached_models, _models_fetched_at, _models_last_fail
+async def _fetch_dynamic_models_for_region(state: AppState, region: str) -> list[ModelInfo] | None:
+    """从健康账号拉取模型。None 为不可用；空列表是有效的 CN 可用模型集合。"""
+    global _cn_catalog_owner
     async with _models_lock:
+        acct = state.pool.pick_by_region(region) if region == "cn" else None
+        if region == "cn":
+            owner = (state.upstream, acct.uid, acct.enterprise_id) if acct is not None else None
+            if owner != _cn_catalog_owner:
+                _cn_catalog_owner = owner
+                _cached_models.pop(region, None)
+                _models_fetched_at.pop(region, None)
+                _models_last_fail.pop(region, None)
         now = time.time()
         cached = _cached_models.get(region, [])
         fetched_at = _models_fetched_at.get(region, 0.0)
         last_fail = _models_last_fail.get(region, 0.0)
 
-        if cached and (now - fetched_at) < DYNAMIC_MODELS_TTL:
+        if fetched_at > 0 and (now - fetched_at) < DYNAMIC_MODELS_TTL:
             return cached
         if last_fail > 0 and (now - last_fail) < MODELS_FAIL_COOLDOWN:
-            return []
+            return cached if region == "cn" and fetched_at > 0 else None
 
-        acct = state.pool.pick_by_region(region)
+        if region == "global":
+            acct = state.pool.pick_by_region(region)
         if acct is None:
-            return []
+            return None
 
         try:
             infos = await state.upstream.fetch_models(acct)
-            if not infos:
+            if not infos and region == "global":
                 state.pool.note_error(acct.uid)
                 _models_last_fail[region] = time.time()
-                return []
+                return None
             prefixed = [
                 ModelInfo(
                     id=f"{region}:{mi.id}" if not mi.id.startswith(f"{region}:") else mi.id,
@@ -341,9 +339,10 @@ async def _fetch_dynamic_models_for_region(state: AppState, region: str) -> list
             _models_last_fail[region] = 0.0
             return prefixed
         except Exception:
-            state.pool.note_error(acct.uid)
+            if region == "global":
+                state.pool.note_error(acct.uid)
             _models_last_fail[region] = time.time()
-            return []
+            return cached if region == "cn" and fetched_at > 0 else None
 
 
 async def _fetch_dynamic_models(state: AppState) -> list[ModelInfo]:
@@ -351,7 +350,7 @@ async def _fetch_dynamic_models(state: AppState) -> list[ModelInfo]:
     out: list[ModelInfo] = []
     for region in ("cn", "global"):
         if state.pool.has_region_accounts(region):
-            out.extend(await _fetch_dynamic_models_for_region(state, region))
+            out.extend((await _fetch_dynamic_models_for_region(state, region)) or [])
     return out
 
 
@@ -396,7 +395,7 @@ async def models(state: StateDep) -> dict[str, Any]:
             # 该区域 0 账号：省略该区域，不编造模型
             continue
         infos = await _fetch_dynamic_models_for_region(state, region)
-        if infos:
+        if infos is not None:
             data.extend([_model_info_to_dict(mi) for mi in infos])
         else:
             # 动态拉取失败但存在账号：回退到该区域的静态切片

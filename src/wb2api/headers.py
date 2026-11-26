@@ -1,6 +1,6 @@
 """上游请求头构造（CN / GLOBAL 双区域）。
 
-登录 / 刷新 / 聊天对齐本机 CodeBuddy CLI 2.184（账号作用域外链登录）。
+中国区登录 / 刷新 / 聊天对齐 CodeBuddy CLI 2.187（账号作用域外链登录）。
 billing / growth 仍用网页控制台指纹 —— 否则 httpx 会发送 ``python-httpx/...``，
 被上游网关判定为「请求不合法」（业务 code ``10085``，即客户端指纹拦截）。
 
@@ -16,11 +16,11 @@ import uuid
 
 from .models import Account
 
-# CodeBuddy CLI 2.184 客户端指纹（OAuth、refresh、chat 用）。
-# 产品名 / 版本与 ``@tencent-ai/codebuddy-code`` 的 CliClientInfoProvider 一致。
-CLI_VERSION = "2.184.0"
+CLI_VERSION = "2.187.0"
 CLI_PRODUCT = "CodeBuddy"
-CLIENT_UA = f"{CLI_PRODUCT}/{CLI_VERSION}"
+CLIENT_UA = f"CLI/{CLI_VERSION} {CLI_PRODUCT}/{CLI_VERSION}"
+GLOBAL_CLI_VERSION = "2.184.0"
+GLOBAL_CLIENT_UA = f"{CLI_PRODUCT}/{GLOBAL_CLI_VERSION}"
 
 # 网页控制台指纹（billing / growth 用）。
 # 桌面端与官网套餐页均为浏览器客户端，必须带真实 UA，否则被网关指纹拦截（10085）。
@@ -42,21 +42,24 @@ def origin_for(account: Account | None) -> str:
 
 def common_headers(account: Account | None) -> dict[str, str]:
     origin = origin_for(account)
-    return {
+    global_account = account is not None and account.is_global()
+    h = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/plain, */*",
         "X-Requested-With": "XMLHttpRequest",
         "Origin": origin,
         "Referer": origin + "/",
-        "User-Agent": CLIENT_UA,
+        "User-Agent": GLOBAL_CLIENT_UA if global_account else CLIENT_UA,
     }
+    if not global_account:
+        h["X-Product"] = "SaaS"
+    return h
 
 
 def anonymous_headers(account: Account | None) -> dict[str, str]:
     """未登录请求（申请 state / 轮询 token）的占位头。
 
-    CLI 2.184 在这些请求上显式声明没有账号上下文，缺 ``X-No-Tenant-Id``
-    会被网关当成未知客户端。
+    账号作用域登录显式声明没有账号上下文。
     """
     h = common_headers(account)
     h["X-No-Authorization"] = "true"
@@ -67,7 +70,7 @@ def anonymous_headers(account: Account | None) -> dict[str, str]:
     return h
 
 
-def chat_headers(account: Account, *, conversation_id: str = "") -> dict[str, str]:
+def chat_headers(account: Account, *, conversation_id: str = "", turn_id: str = "") -> dict[str, str]:
     """chat 专属账号头。安全红线：绝不携带 X-Refresh-Token。"""
     h = common_headers(account)
     if account.access_token:
@@ -80,6 +83,8 @@ def chat_headers(account: Account, *, conversation_id: str = "") -> dict[str, st
         h["X-No-User-Id"] = "true"
     if account.enterprise_id:
         h["X-Enterprise-Id"] = account.enterprise_id
+        if not account.is_global():
+            h["X-Tenant-Id"] = account.enterprise_id
     else:
         h["X-No-Enterprise-Id"] = "true"
     if account.domain:
@@ -88,14 +93,33 @@ def chat_headers(account: Account, *, conversation_id: str = "") -> dict[str, st
         h["X-No-Department-Info"] = "true"
     h["X-Product"] = "SaaS"
     h["X-IDE-Type"] = "CLI"
-    h["X-IDE-Name"] = CLI_PRODUCT
-    h["X-IDE-Version"] = CLI_VERSION
+    global_account = account.is_global()
+    h["X-IDE-Name"] = CLI_PRODUCT if global_account else "CLI"
+    h["X-IDE-Version"] = GLOBAL_CLI_VERSION if global_account else CLI_VERSION
     h["X-Agent-Intent"] = "craft"
     message_id = uuid.uuid4().hex
     h["X-Conversation-ID"] = conversation_id or message_id
-    h["X-Conversation-Request-ID"] = message_id
+    h["X-Conversation-Request-ID"] = message_id if global_account else turn_id or uuid.uuid4().hex
     h["X-Conversation-Message-ID"] = message_id
     h["X-Request-ID"] = message_id
+    if not global_account:
+        h["X-Agent-Core"] = "agent-cli"
+        h["X-Agent-Type"] = "main"
+        h["Accept"] = "text/event-stream, application/json"
+    return h
+
+
+def cn_model_headers(account: Account) -> dict[str, str]:
+    """已登录的产品配置 / 企业模型目录请求。"""
+    h = common_headers(account)
+    h["Authorization"] = "Bearer " + account.access_token
+    if account.uid:
+        h["X-User-Id"] = account.uid
+    if account.domain:
+        h["X-Domain"] = account.domain
+    if account.enterprise_id:
+        h["X-Enterprise-Id"] = account.enterprise_id
+        h["X-Tenant-Id"] = account.enterprise_id
     return h
 
 
@@ -133,5 +157,7 @@ def refresh_headers(account: Account) -> dict[str, str]:
     h["X-Refresh-Token"] = account.refresh_token
     if account.enterprise_id:
         h["X-Enterprise-Id"] = account.enterprise_id
+        if not account.is_global():
+            h["X-Tenant-Id"] = account.enterprise_id
     h["X-Auth-Refresh-Source"] = "plugin"
     return h

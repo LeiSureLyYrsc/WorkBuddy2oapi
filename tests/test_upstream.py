@@ -5,15 +5,21 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
+from wb2api.chat_service import ChatBadRequest, chat_non_stream, open_stream_session
 from wb2api.config import Config
+from wb2api.metrics import Collector
 from wb2api.models import Account, AccountStatus
 from wb2api.oauth import LoginManager, normalize_region
+from wb2api.pool import AccountPool
+from wb2api.routers import openai_api
 from wb2api.scheduler import Scheduler, cst_day, next_fire
+from wb2api.session import StickyRouter
 from wb2api.upstream import (
     CHAT_BASE_CN,
     CHAT_BASE_GLOBAL,
@@ -201,7 +207,7 @@ async def test_poll_login_pending_and_success() -> None:
         url = str(request.url)
         if "/v2/plugin/auth/token" in url and "/refresh" not in url:
             if step == "pending":
-                # CLI 2.184：浏览器尚未完成时返回业务码 11217，而不是 HTTP 4xx。
+                # 浏览器尚未完成时，上游用业务码 11217 表示继续轮询。
                 return httpx.Response(200, json={"code": 11217, "msg": "authorization pending"})
             else:
                 return httpx.Response(
@@ -394,6 +400,127 @@ async def test_login_manager_lifecycle() -> None:
         sess2 = await mgr.start("global")
         cancelled = mgr.cancel(sess2.id)
         assert cancelled.status == "cancelled"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cn_login_reuses_exchanged_token_and_treats_account_pending_as_pending() -> None:
+    requests: list[str] = []
+    state = "opaque&state=1+2"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        requests.append(path)
+        assert req.url.host == "copilot.tencent.com"
+        assert req.headers["X-Domain"] == "copilot.tencent.com"
+        assert req.headers["X-Product"] == "SaaS"
+        assert req.headers["X-No-Tenant-Id"] == "true"
+        assert "X-Refresh-Token" not in req.headers
+        if path == "/v2/plugin/auth/state":
+            assert req.method == "POST" and req.url.params["platform"] == "CLI"
+            return httpx.Response(200, json={"data": {
+                "state": state,
+                "authUrl": "https://www.workbuddy.cn/login?source=cli&version=old#step",
+            }})
+        if path == "/v2/plugin/auth/token":
+            assert req.url.params["state"] == state
+            assert "Authorization" not in req.headers
+            return httpx.Response(200, json={"data": {
+                "accessToken": "fixture-access", "refreshToken": "fixture-refresh", "expiresAt": 2_000_000_000_456,
+            }})
+        assert path == "/v2/plugin/account" and not req.url.query
+        assert req.headers["Authorization"] == "Bearer fixture-access"
+        if requests.count(path) == 1:
+            return httpx.Response(409, json={"code": 12151, "msg": "account pending"})
+        return httpx.Response(200, json={"data": {"uid": "cn-user", "nickname": "CN"}})
+
+    client = UpstreamClient(transport=httpx.MockTransport(handler))
+    try:
+        manager = LoginManager(client)
+        session = await manager.start("cn")
+        auth = httpx.URL(session.auth_url)
+        assert auth.host == "copilot.tencent.com"
+        assert dict(auth.params) == {"source": "cli", "version": "2.187.0"}
+        assert auth.fragment == "step"
+        pending = await manager.poll(session.id)
+        assert pending.status == "pending" and "等待账号信息" in pending.message
+        assert manager.take_account(session.id) is None
+        assert (await manager.poll(session.id)).status == "success"
+        account = manager.take_account(session.id)
+        assert account is not None and account.expires_at == 2_000_000_000
+        assert requests == ["/v2/plugin/auth/state", "/v2/plugin/auth/token", "/v2/plugin/account", "/v2/plugin/account"]
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cn_cancelling_an_in_flight_login_does_not_save_a_late_account() -> None:
+    fetching_account = asyncio.Event()
+    finish_account = asyncio.Event()
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/auth/state"):
+            return httpx.Response(200, json={"data": {"state": "fixture"}})
+        if req.url.path.endswith("/auth/token"):
+            return httpx.Response(200, json={"data": {"accessToken": "fixture"}})
+        fetching_account.set()
+        await finish_account.wait()
+        return httpx.Response(200, json={"data": {"uid": "late-user"}})
+
+    client = UpstreamClient(transport=httpx.MockTransport(handler))
+    try:
+        manager = LoginManager(client)
+        session = await manager.start("cn")
+        poll = asyncio.create_task(manager.poll(session.id))
+        try:
+            await asyncio.wait_for(fetching_account.wait(), 1)
+            assert (await manager.poll(session.id)).status == "pending"
+            assert manager.cancel(session.id).status == "cancelled"
+        finally:
+            finish_account.set()
+            result = await poll
+        assert result.status == "cancelled"
+        assert manager.take_account(session.id) is None
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", ["same", "mismatch", "unavailable", "invalid_refresh"])
+async def test_cn_refresh_uses_absolute_expiry_and_keeps_account_identity(profile: str) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/refresh"):
+            assert req.headers["X-Refresh-Token"] == "old-refresh"
+            assert "Authorization" not in req.headers
+            if profile == "invalid_refresh":
+                return httpx.Response(401, json={"message": "expired"})
+            return httpx.Response(200, json={"data": {
+                "accessToken": "new-access", "refreshToken": "new-refresh", "expiresAt": 2_000_000_000_234,
+            }})
+        assert req.headers["Authorization"] == "Bearer new-access"
+        assert "X-Refresh-Token" not in req.headers
+        assert "X-Enterprise-Id" not in req.headers and req.headers["X-No-Tenant-Id"] == "true"
+        if profile == "unavailable":
+            raise httpx.ReadTimeout("profile unavailable", request=req)
+        uid = "other-user" if profile == "mismatch" else "cn-user"
+        return httpx.Response(200, json={"data": {"uid": uid, "enterpriseId": "ent-1", "nickname": "new name"}})
+
+    client = UpstreamClient(transport=httpx.MockTransport(handler))
+    try:
+        account = Account(uid="cn-user", domain="copilot.tencent.com", enterprise_id="ent-1",
+                          access_token="old-access", refresh_token="old-refresh", nickname="old name", alias="local alias")
+        if profile in ("mismatch", "invalid_refresh"):
+            with pytest.raises(UpstreamError) as err:
+                await client.refresh_token(account)
+            assert err.value.kind == ErrKind.session_dead
+            assert (account.access_token, account.refresh_token) == ("old-access", "old-refresh")
+        else:
+            await client.refresh_token(account)
+            assert (account.access_token, account.refresh_token) == ("new-access", "new-refresh")
+            assert account.expires_at == 2_000_000_000
+            assert account.nickname == ("new name" if profile == "same" else "old name")
+        assert (account.uid, account.enterprise_id, account.alias) == ("cn-user", "ent-1", "local alias")
     finally:
         await client.aclose()
 
@@ -594,7 +721,7 @@ async def test_fetch_models_and_efforts() -> None:
     transport = httpx.MockTransport(handler)
     client = UpstreamClient(transport=transport)
     try:
-        acct = Account(access_token="tok_models", domain="copilot.tencent.com")
+        acct = Account(access_token="tok_models", domain="www.workbuddy.ai")
         models = await client.fetch_models(acct)
         assert len(models) == 2
         assert models[0].id == "claude-3-5-sonnet"
@@ -605,6 +732,171 @@ async def test_fetch_models_and_efforts() -> None:
         # 无 cli agent 分组时使用目录本身，且跳过 disabled。
         assert "disabled-model" not in {m.id for m in models}
         assert client.efforts == {"claude-3-5-sonnet": ["low", "medium", "high"]}
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cn_product_catalog_and_enterprise_models_are_isolated_from_global() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        requests.append(req)
+        path = req.url.path
+        if path == "/v3/config":
+            assert req.url.host == "copilot.tencent.com"
+            assert req.headers["Authorization"] == "Bearer cn-access"
+            assert req.headers["X-Tenant-Id"] == "ent-1"
+            assert "X-Refresh-Token" not in req.headers
+            return httpx.Response(200, json={"data": {
+                "agents": [{"name": "cli", "models": ["hy3", "glm-5.3-flash", "disabled"]}],
+                "models": [
+                    {"id": "glm-5.3-flash", "reasoning": {"supportedEfforts": ["low", "high"]}},
+                    {"id": "hy3", "maxInputTokens": 200_000},
+                    {"id": "disabled", "disabled": True},
+                    {"id": "web-only"},
+                ],
+            }})
+        if path == "/console/enterprises/ent-1/config/models":
+            return httpx.Response(200, json={"data": [
+                {"id": "org-chat", "tags": ["chat"], "maxInputTokens": 256_000},
+                {"id": "org-image", "tags": ["text-to-image"]},
+            ]})
+        if path == "/console/enterprises/personal/models":
+            assert req.url.host == "www.workbuddy.ai"
+            return httpx.Response(200, json={"code": 0, "data": {"models": [
+                {"id": "glm-5.3-flash", "reasoning": {"supportedEfforts": ["max"]}},
+            ]}})
+        assert path == "/v2/chat/completions"
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    cn = Account(uid="cn-user", domain="copilot.tencent.com", enterprise_id="ent-1", access_token="cn-access")
+    gl = Account(uid="global-user", domain="workbuddy.ai", access_token="global-access")
+    client = UpstreamClient(transport=httpx.MockTransport(handler))
+    try:
+        models = await client.fetch_models(cn)
+        assert [m.id for m in models] == ["org-chat", "hy3", "glm-5.3-flash"]
+        assert (models[1].context_window, models[1].max_tokens) == (200_000, 64_000)
+        await client.fetch_models(gl)
+        body = b'{"model":"glm-5.3-flash","reasoning_effort":"max"}'
+        for acct, expected in [(cn, "high"), (gl, "max")]:
+            response, status, _ = await client.chat_stream(acct, body)
+            assert response is not None and status == 200
+            await response.aclose()
+            assert json.loads(requests[-1].content)["reasoning_effort"] == expected
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cn_model_route_preserves_empty_catalog_and_static_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = AccountPool()
+    pool.add(Account(uid="cn-user", domain="copilot.tencent.com"))
+    requests: list[str] = []
+    fail = False
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        requests.append(req.url.path)
+        if fail:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"data": {"agents": [{"name": "cli", "models": []}]}})
+
+    for attr in ("_cached_models", "_models_fetched_at", "_models_last_fail"):
+        monkeypatch.setattr(openai_api, attr, {})
+    monkeypatch.setattr(openai_api, "_cn_catalog_owner", None)
+    client = UpstreamClient(transport=httpx.MockTransport(handler))
+    try:
+        state = SimpleNamespace(pool=pool, upstream=client)
+        assert (await openai_api.models(state))["data"] == []
+        assert (await openai_api.models(state))["data"] == []
+        assert requests == ["/v3/config"]
+        fail = True
+        openai_api._models_fetched_at["cn"] = 1.0
+        assert (await openai_api.models(state))["data"] == []  # 最近一次目录优先于静态兜底
+        for attr in ("_cached_models", "_models_fetched_at", "_models_last_fail"):
+            getattr(openai_api, attr).clear()
+        by_id = {m["id"]: m for m in (await openai_api.models(state))["data"]}
+        assert by_id["cn:hy3"]["context_length"] == 192_000
+        assert by_id["cn:deepseek-v4.1-flash"]["max_output_tokens"] == 128_000
+        assert "cn:hy3-preview" not in by_id and all(m.startswith("cn:") for m in by_id)
+        assert requests == ["/v3/config"] * 3
+    finally:
+        await client.aclose()
+
+
+def _cn_chat_state(client: UpstreamClient) -> SimpleNamespace:
+    pool = AccountPool()
+    for uid in ("cn-user-1", "cn-user-2"):
+        pool.add(Account(uid=uid, domain="copilot.tencent.com", expires_at=2_000_000_000))
+    return SimpleNamespace(pool=pool, upstream=client, cfg=Config(), metrics=Collector(""),
+                           sticky=StickyRouter(available=pool.available_uids))
+
+
+@pytest.mark.asyncio
+async def test_cn_chat_handles_cli_sse_and_keeps_turn_id_across_retry() -> None:
+    requests: list[httpx.Request] = []
+    chunks = [
+        {"choices": [{"index": 0, "delta": {"reasoning": "Think "}}]},
+        {"choices": [{"index": 0, "delta": {"reasoning_content": "again", "reasoning": "ignore"}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+           "function": {"name": "lookup", "arguments": '{"ok":'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "true}"}}]},
+                      "finish_reason": "tool_calls"}]},
+        {"choices": [], "usage": {"completion_tokens": 2}},
+    ]
+    sse = "".join("data:" + json.dumps(chunk) + "\n\n" for chunk in chunks) + "data:[DONE]\n\n"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/v2/chat/completions"
+        assert req.headers["X-Conversation-ID"] == "session-1"
+        assert "X-Refresh-Token" not in req.headers
+        assert json.loads(req.content)["model"] == "hy3"
+        requests.append(req)
+        if len(requests) == 1:
+            return httpx.Response(429, json={"error": {"data": {"code": "6003"}}})
+        return httpx.Response(200, text=sse, headers={"Content-Type": "text/event-stream"})
+
+    client = UpstreamClient(transport=httpx.MockTransport(handler))
+    try:
+        state = _cn_chat_state(client)
+        body = b'{"model":"cn:hy3","metadata":{"conversation_id":"session-1"}}'
+        session = await open_stream_session(state, body, pinned_uid="cn-user-1")
+        frames = [payload async for payload in session.frames()]
+        assert frames[-1] == "[DONE]" and frames.count("[DONE]") == 1
+        assert json.loads(frames[0])["choices"][0]["delta"] == {"reasoning_content": "Think "}
+        assert json.loads(frames[1])["model"] == "cn:hy3"
+        status, complete, _ = await chat_non_stream(state, body)
+        assert status == 200 and complete["model"] == "cn:hy3"
+        assert complete["usage"] == {"completion_tokens": 2}
+        choice = complete["choices"][0]
+        assert choice["finish_reason"] == "tool_calls"
+        assert choice["message"]["reasoning_content"] == "Think again"
+        assert choice["message"]["tool_calls"][0]["function"]["arguments"] == '{"ok":true}'
+        turns = [r.headers["X-Conversation-Request-ID"] for r in requests]
+        assert len(turns) == 3 and turns[0] == turns[1] != turns[2]
+        assert len({r.headers["X-Request-ID"] for r in requests}) == 3
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cn_chat_rejects_context_overflow_without_rotating() -> None:
+    requests: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        requests.append(req.headers["X-User-Id"])
+        return httpx.Response(400, json={"error": {"data": {"code": 11115}}})
+
+    client = UpstreamClient(transport=httpx.MockTransport(handler))
+    try:
+        state = _cn_chat_state(client)
+        with pytest.raises(ChatBadRequest) as err:
+            await open_stream_session(state, b'{"model":"cn:hy3"}', pinned_uid="cn-user-1")
+        assert err.value.status == 400
+        assert requests == ["cn-user-1"]
+        assert all(not a.cooling and a.in_flight == 0 for a in state.pool.list())
+        assert classify(429, '{"code":14018}', cn_chat=True) == ErrKind.hard_credit
+        assert classify(429, '{"code":14018}') == ErrKind.soft_rate
     finally:
         await client.aclose()
 
@@ -731,4 +1023,3 @@ async def test_chat_stream_and_idle_timeout() -> None:
         assert "idle timeout" in exc_info.value.msg
     finally:
         await client.aclose()
-

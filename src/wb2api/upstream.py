@@ -1,9 +1,4 @@
-"""直连 WorkBuddy 上游（chat / billing / auth / growth）异步客户端。
-
-严格对齐 Go 实现：
-- workbuddy2api/internal/upstream/client.go, resource.go, idle.go
-- workbuddy2api-gui/internal/upstream/client.go
-"""
+"""CodeBuddy / WorkBuddy 的聊天、模型、计费与登录客户端。"""
 
 from __future__ import annotations
 
@@ -12,6 +7,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from http import HTTPStatus
 import json
 import logging
 import re
@@ -20,14 +16,17 @@ from typing import Any
 
 import httpx
 
+from .cn_catalog import CN_CLI_MODELS
 from .headers import (
-    CLIENT_UA,
+    CLI_VERSION,
+    GLOBAL_CLIENT_UA,
     anonymous_headers,
     billing_headers,
     chat_headers,
+    cn_model_headers,
     refresh_headers,
 )
-from .models import Account
+from .models import Account, normalize_token_expiry
 from .payload import PromptGuard, prepare_body
 
 logger = logging.getLogger("wb2api.upstream")
@@ -41,13 +40,15 @@ BILLING_BASE_CN = "https://www.codebuddy.cn"
 CHAT_BASE_GLOBAL = "https://www.workbuddy.ai"
 BILLING_BASE_GLOBAL = "https://www.workbuddy.ai"
 
-# CLI 2.184 登录轮询：浏览器尚未完成时上游返回这两个业务码，而不是 HTTP 4xx。
+# 两阶段登录轮询：浏览器尚未完成 / 换票后账号资料尚未就绪。
 LOGIN_TOKEN_PENDING_CODE = 11217
 LOGIN_ACCOUNT_PENDING_CODE = 12151
 
 # product.json authentication.attributes.prefixPath。CLI 拼的是 ``/v2${prefixPath}/auth/...``，
 # 国内与国际版都是 ``/plugin``；去掉这段会打到不存在的 ``/v2/auth/state``（404 Route Not Found）。
 AUTH_PREFIX = "/plugin"
+
+_CN_CORE_HOSTS = frozenset({"copilot.tencent.com", "www.workbuddy.cn", "wb.tencentbuddy.com"})
 
 _CST_TZ = timezone(timedelta(hours=8))
 _MODEL_RATE_LIMIT_RE = re.compile(r'"code"\s*:\s*"?6004"?')
@@ -144,10 +145,47 @@ def is_fingerprint_rejected(body: str) -> bool:
     return any(m in body for m in FINGERPRINT_MARKERS)
 
 
-def classify(status: int, body: str) -> ErrKind:
+_CN_QUOTA_CODES = frozenset({14001, 14012, 14013, 14014, 14018, 14019, 14022, 14023, 14024})
+
+
+def _business_code(value: Any) -> int:
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,8}", value):
+        return int(value)
+    return 0
+
+
+def _cn_chat_error_code(body: str) -> int:
+    try:
+        obj = json.loads(body)
+    except ValueError:
+        return 0
+    if not isinstance(obj, dict):
+        return 0
+    error = obj.get("error")
+    if isinstance(error, dict):
+        data = error.get("data")
+        nested = _business_code(data.get("code")) if isinstance(data, dict) else 0
+        code = nested or _business_code(error.get("code"))
+        if code:
+            return code
+    return _business_code(obj.get("code"))
+
+
+def classify(status: int, body: str, *, cn_chat: bool = False) -> ErrKind:
     """按 HTTP 状态码 + body 判定错误类别（判定顺序：自严到宽）。"""
     if status == 402:
         return ErrKind.hard_credit
+
+    if cn_chat:
+        code = _cn_chat_error_code(body)
+        if code == 11115:
+            return ErrKind.bad_params
+        if code in _CN_QUOTA_CODES:
+            return ErrKind.hard_credit
+        if (6000 <= code <= 6008 or code == 14003) and not is_fingerprint_rejected(body):
+            return ErrKind.soft_rate
 
     lower = body.lower()
     for m in HARD_MARKERS:
@@ -266,6 +304,65 @@ class ModelInfo:
     context_window: int = 0
     max_tokens: int = 0
     efforts: list[str] = field(default_factory=list)
+
+
+def _token_expiry(data: dict[str, Any], *, cn: bool) -> int:
+    if cn:
+        expires_at = normalize_token_expiry(data.get("expiresAt"))
+        if expires_at > 0:
+            return expires_at
+    expires_in = int(data.get("expiresIn") or 0)
+    return int(time.time() + expires_in) if expires_in > 0 else 0
+
+
+def _model_token_limit(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def _cn_catalog_models(product: dict[str, Any], enterprise: list[Any]) -> list[ModelInfo]:
+    """以包内列表为默认，云端 CLI 分组可覆盖，企业目录补充带 chat 标签的模型。"""
+    by_id: dict[str, dict[str, Any]] = {
+        mid: {"maxInputTokens": ctx, "maxOutputTokens": out, "reasoning": {"supportedEfforts": efforts}}
+        for mid, ctx, out, efforts in CN_CLI_MODELS
+    }
+    selected = list(by_id)
+    agents = product.get("agents")
+    if isinstance(agents, list):
+        for agent in agents:
+            if isinstance(agent, dict) and agent.get("name") == "cli" and isinstance(agent.get("models"), list):
+                selected = [mid for mid in agent["models"] if isinstance(mid, str) and mid]
+                break
+
+    models = product.get("models")
+    for rows, add_chat_tags in ((models, False), (enterprise, True)):
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(mid := row.get("id"), str) or not mid:
+                continue
+            by_id[mid] = {**by_id.get(mid, {}), **row}
+            tags = row.get("tags")
+            if add_chat_tags and isinstance(tags, list) and "chat" in tags and mid not in selected:
+                selected.insert(0, mid)
+
+    result = []
+    for mid in dict.fromkeys(selected):
+        model = by_id.get(mid)
+        if model is None or model.get("disabled"):
+            continue
+        reasoning = model.get("reasoning")
+        efforts = reasoning.get("supportedEfforts") if isinstance(reasoning, dict) else None
+        result.append(ModelInfo(
+            id=mid,
+            name=str(model.get("name") or mid),
+            context_window=_model_token_limit(model.get("maxInputTokens")),
+            max_tokens=_model_token_limit(model.get("maxOutputTokens")),
+            efforts=[v for v in efforts if isinstance(v, str)] if isinstance(efforts, (list, tuple)) else [],
+        ))
+    return result
 
 
 @dataclass
@@ -423,6 +520,8 @@ class UpstreamClient:
         self.prompt_guard = PromptGuard.from_config(prompt_guard)
         self.idle_timeout_seconds = idle_timeout_seconds
         self.efforts: dict[str, list[str]] = {}
+        self._cn_default_efforts = {mid: list(efforts) for mid, _, _, efforts in CN_CLI_MODELS if efforts}
+        self._cn_efforts: dict[tuple[str, str], dict[str, list[str]]] = {}
 
         self.chat_base_cn = chat_base_cn
         self.billing_base_cn = billing_base_cn
@@ -476,10 +575,15 @@ class UpstreamClient:
 
         if resp.status_code >= 400:
             kind = classify(resp.status_code, raw_text)
+            try:
+                env = json.loads(raw_text)
+            except ValueError:
+                env = None
+            code = _business_code(env.get("code")) if isinstance(env, dict) else 0
             msg = raw_text.strip().replace("\n", " ")
             if len(msg) > 200:
                 msg = msg[:200]
-            raise UpstreamError(kind=kind, status=resp.status_code, msg=msg)
+            raise UpstreamError(kind=kind, status=resp.status_code, msg=msg, code=code)
 
         try:
             env = json.loads(raw_text)
@@ -520,7 +624,7 @@ class UpstreamClient:
                 kind=kind,
                 status=resp.status_code,
                 msg=f"code={code} msg={truncated_msg}{hint}",
-                code=code if isinstance(code, int) else 0,
+                code=_business_code(code),
             )
 
         return env.get("data")
@@ -555,27 +659,43 @@ class UpstreamClient:
     # -----------------------------------------------------------------------
 
     def _login_platform(self, region: str) -> str:
-        """CLI 2.184 用产品 ``platform``，国内与国际版安装包都是 ``CLI``。"""
+        """两区账号作用域登录都使用产品的 ``CLI`` 平台。"""
         return "CLI"
 
     def _login_dummy(self, region: str) -> Account:
-        domain = "www.workbuddy.ai" if region.lower() == "global" else "copilot.tencent.com"
+        domain = "www.workbuddy.ai" if region.lower() == "global" else httpx.URL(self.chat_base_cn).host
         return Account(domain=domain)
 
     @staticmethod
     def _is_login_pending(err: UpstreamError, pending_code: int) -> bool:
         """CLI 只把指定业务码当成「浏览器还没登完」。"""
-        if err.code == pending_code:
-            return True
-        return f"code={pending_code}" in (err.msg or "")
+        return err.code == pending_code
+
+    def _cn_login_url(self, auth_url: str) -> str:
+        """只对已知的官方 HTTPS 登录地址同步 API 主机和 CLI 版本。"""
+        try:
+            url = httpx.URL(auth_url)
+        except httpx.InvalidURL:
+            return auth_url
+        if url.scheme != "https" or url.port is not None or url.userinfo:
+            return auth_url
+        base = httpx.URL(self.chat_base_cn)
+        if url.host in _CN_CORE_HOSTS and base.scheme == "https" and base.host in _CN_CORE_HOSTS and base.port is None:
+            url = url.copy_with(host=base.host)
+        if url.host in _CN_CORE_HOSTS or url.host == "www.codebuddy.cn":
+            return str(url.copy_set_param("version", CLI_VERSION))
+        return auth_url
 
     async def start_login(self, region: str) -> tuple[str, str]:
         """发起账号作用域外链登录，返回 (state, auth_url)。"""
         base = self._chat_base(region=region)
         platform = self._login_platform(region)
-        url = f"{base}/v2{AUTH_PREFIX}/auth/state?platform={platform}"
-        headers = anonymous_headers(self._login_dummy(region))
-        req = self.http.build_request("POST", url, headers=headers, json={})
+        url = f"{base}/v2{AUTH_PREFIX}/auth/state"
+        dummy = self._login_dummy(region)
+        headers = anonymous_headers(dummy)
+        if not dummy.is_global():
+            headers["X-Domain"] = dummy.domain
+        req = self.http.build_request("POST", url, headers=headers, params={"platform": platform}, json={})
         data = await self._do_json(req)
 
         if not isinstance(data, dict):
@@ -586,19 +706,28 @@ class UpstreamClient:
         if not state:
             raise UpstreamError(kind=ErrKind.client, status=200, msg="授权响应缺少 state")
         if not auth_url:
-            auth_url = f"{base}/login?state={state}&platform={platform}"
+            auth_url = str(httpx.URL(f"{base}/login", params={"state": state, "platform": platform}))
+        if not dummy.is_global():
+            auth_url = self._cn_login_url(auth_url)
         return state, auth_url
 
     async def poll_login(self, region: str, state: str) -> Account | None:
         """轮询登录结果。尚未完成返回 None；成功返回 Account。"""
+        account = await self.poll_login_token(region, state)
+        return await self.finish_login(account) if account is not None else None
+
+    async def poll_login_token(self, region: str, state: str) -> Account | None:
+        """换票，不等账号资料；调用方可在下一轮轮询中复用已取得的 token。"""
         if not state or not state.strip():
             raise ValueError("缺少 state")
 
         base = self._chat_base(region=region)
-        url = f"{base}/v2{AUTH_PREFIX}/auth/token?state={state}"
+        url = f"{base}/v2{AUTH_PREFIX}/auth/token"
         dummy = self._login_dummy(region)
         headers = anonymous_headers(dummy)
-        req = self.http.build_request("GET", url, headers=headers)
+        if not dummy.is_global():
+            headers["X-Domain"] = dummy.domain
+        req = self.http.build_request("GET", url, headers=headers, params={"state": state})
 
         try:
             data = await self._do_json(req)
@@ -618,32 +747,38 @@ class UpstreamClient:
         domain = str(data.get("domain") or "")
         if not domain:
             domain = dummy.domain
+        if not dummy.is_global() and Account(domain=domain).is_global():
+            raise UpstreamError(ErrKind.client, msg="登录凭证区域与中国区不匹配")
 
-        expires_in = int(data.get("expiresIn") or 0)
-        expires_at = int(time.time() + expires_in) if expires_in > 0 else 0
-
-        acct = Account(
+        return Account(
             access_token=access_token,
             refresh_token=refresh_token,
-            expires_at=expires_at,
+            expires_at=_token_expiry(data, cn=not dummy.is_global()),
             domain=domain,
         )
 
-        # CLI 换票成功后用 Bearer 拉当前账号，不再带 state。
-        info = await self._fetch_current_account(acct)
-        acct.uid = str(info.get("uid") or "")
+    async def finish_login(self, acct: Account) -> Account | None:
+        """CLI 换票成功后用 Bearer 轮询当前账号，不再带 state。"""
+        try:
+            info = await self._fetch_current_account(acct)
+        except UpstreamError as err:
+            if not acct.is_global() and self._is_login_pending(err, LOGIN_ACCOUNT_PENDING_CODE):
+                return None
+            raise
+        uid = str(info.get("uid") or "")
+        if not uid:
+            raise ValueError("登录成功但未能获取 uid")
+        domain = str(info.get("domain") or acct.domain)
+        if not acct.is_global() and Account(domain=domain).is_global():
+            raise UpstreamError(ErrKind.client, msg="账号资料区域与中国区不匹配")
+        acct.uid = uid
         acct.enterprise_id = str(info.get("enterpriseId") or "")
         acct.nickname = str(info.get("nickname") or "")
-        if info.get("domain"):
-            acct.domain = str(info["domain"])
-
-        if not acct.uid:
-            raise ValueError("登录成功但未能获取 uid")
-
+        acct.domain = domain
         return acct
 
     async def _fetch_current_account(self, account: Account) -> dict[str, Any]:
-        """``GET /v2/plugin/account``。账号资料尚未就绪时返回空 dict。"""
+        """``GET /v2/plugin/account``，仅使用访问 token。"""
         url = f"{self._chat_base(account)}/v2{AUTH_PREFIX}/account"
         headers = refresh_headers(account)
         headers.pop("X-Refresh-Token", None)
@@ -653,11 +788,16 @@ class UpstreamClient:
         headers["X-No-Enterprise-Id"] = "true"
         headers["X-No-Department-Info"] = "true"
         headers["X-No-Tenant-Id"] = "true"
+        if not account.is_global():
+            headers.pop("X-Enterprise-Id", None)
+            headers.pop("X-Tenant-Id", None)
+            if account.domain:
+                headers["X-Domain"] = account.domain
         req = self.http.build_request("GET", url, headers=headers)
         try:
             data = await self._do_json(req)
         except UpstreamError as ue:
-            if self._is_login_pending(ue, LOGIN_ACCOUNT_PENDING_CODE):
+            if account.is_global() and self._is_login_pending(ue, LOGIN_ACCOUNT_PENDING_CODE):
                 return {}
             raise
         return data if isinstance(data, dict) else {}
@@ -669,8 +809,16 @@ class UpstreamClient:
 
         url = f"{self._chat_base(account)}/v2{AUTH_PREFIX}/auth/token/refresh"
         headers = refresh_headers(account)
+        cn = not account.is_global()
+        if cn and account.domain:
+            headers["X-Domain"] = account.domain
         req = self.http.build_request("POST", url, headers=headers, json={})
-        data = await self._do_json(req)
+        try:
+            data = await self._do_json(req)
+        except UpstreamError as err:
+            if cn and err.kind == ErrKind.client and err.status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+                raise UpstreamError(ErrKind.session_dead, status=err.status, msg="刷新凭证无效，请重新登录", code=err.code) from err
+            raise
 
         if not isinstance(data, dict) or not data.get("accessToken"):
             raise UpstreamError(
@@ -678,27 +826,46 @@ class UpstreamClient:
                 msg="refresh_failed: no accessToken in response — re-login required",
             )
 
-        kept_alias = account.alias
-        account.access_token = str(data["accessToken"])
-        if data.get("refreshToken"):
-            account.refresh_token = str(data["refreshToken"])
-        if data.get("domain"):
-            account.domain = str(data["domain"])
-        expires_in = int(data.get("expiresIn") or 0)
-        if expires_in > 0:
-            account.expires_at = int(time.time() + expires_in)
+        expires_at = _token_expiry(data, cn=cn)
+        domain = str(data.get("domain") or account.domain)
+        if cn and Account(domain=domain).is_global():
+            raise UpstreamError(ErrKind.client, msg="刷新凭证区域与中国区不匹配")
+        if not cn:
+            # 保留国际区的原有刷新顺序与账号资料回填行为。
+            account.access_token = str(data["accessToken"])
+            account.refresh_token = str(data.get("refreshToken") or account.refresh_token)
+            account.expires_at = expires_at or account.expires_at
+            account.domain = domain
+            try:
+                info = await self._fetch_current_account(account)
+            except UpstreamError:
+                return
+            account.uid = str(info.get("uid") or account.uid)
+            account.enterprise_id = str(info.get("enterpriseId") or account.enterprise_id)
+            account.nickname = str(info.get("nickname") or account.nickname)
+            return
 
+        updated = Account(
+            uid=account.uid,
+            enterprise_id=account.enterprise_id,
+            domain=domain,
+            access_token=str(data["accessToken"]),
+            refresh_token=str(data.get("refreshToken") or account.refresh_token),
+            expires_at=expires_at or account.expires_at,
+        )
         try:
-            info = await self._fetch_current_account(account)
-        except UpstreamError:
+            info = await self._fetch_current_account(updated)
+        except (UpstreamError, httpx.HTTPError):
+            # 已拿到新凭证，资料查询失败不能丢弃它（refresh token 可能已轮换）。
             info = {}
         if info.get("uid"):
-            account.uid = str(info["uid"])
-        if info.get("enterpriseId"):
-            account.enterprise_id = str(info["enterpriseId"])
-        if info.get("nickname"):
-            account.nickname = str(info["nickname"])
-        account.alias = kept_alias
+            if str(info["uid"]) != account.uid or str(info.get("enterpriseId") or "") != account.enterprise_id:
+                raise UpstreamError(ErrKind.session_dead, msg="刷新返回的账号身份不匹配，请重新登录")
+            account.nickname = str(info.get("nickname") or account.nickname)
+        account.access_token = updated.access_token
+        account.refresh_token = updated.refresh_token
+        account.expires_at = updated.expires_at
+        account.domain = updated.domain
 
     # -----------------------------------------------------------------------
     # 聊天与模型
@@ -710,14 +877,17 @@ class UpstreamClient:
         body: bytes,
         *,
         conversation_id: str = "",
+        turn_id: str = "",
     ) -> tuple[httpx.Response | None, int, bytes]:
         """发起聊天 SSE 请求。2xx 返回 (response, 200, b"")，非 2xx 返回 (None, status, raw_bytes)。"""
         url = f"{self._chat_base(account)}/v2/chat/completions"
-        headers = chat_headers(account, conversation_id=conversation_id)
+        headers = chat_headers(account, conversation_id=conversation_id, turn_id=turn_id)
         out_body = prepare_body(
             body,
             sanitize=self.sanitize,
-            efforts=self.efforts,
+            efforts=self.efforts if account.is_global() else self._cn_efforts.get(
+                (account.uid, account.enterprise_id), self._cn_default_efforts
+            ),
             guard=self.prompt_guard,
         )
         req = self.chat_http.build_request("POST", url, headers=headers, content=out_body)
@@ -736,15 +906,18 @@ class UpstreamClient:
 
     async def fetch_models(self, account: Account) -> list[ModelInfo]:
         """获取上游模型列表并刷新 supportedEfforts 缓存。"""
+        if not account.is_global():
+            return await self._fetch_cn_models(account)
+
         chat_base = self._chat_base(account)
         url = f"{chat_base}/console/enterprises/personal/models"
-        origin = "https://www.workbuddy.ai" if account.is_global() else "https://www.codebuddy.cn"
+        origin = "https://www.workbuddy.ai"
         headers = {
             "Authorization": f"Bearer {account.access_token}",
             "Accept": "application/json",
             "Origin": origin,
             "Referer": f"{origin}/",
-            "User-Agent": CLIENT_UA,
+            "User-Agent": GLOBAL_CLIENT_UA,
         }
         req = self.http.build_request("GET", url, headers=headers)
         resp = await self.http.send(req)
@@ -768,8 +941,7 @@ class UpstreamClient:
 
         data = env.get("data") or {}
         models_list = data.get("models") or []
-        # CLI 2.184 不再按 agents[name=cli] 取子集；目录本身就是客户端模型表。
-        # 旧响应若仍带 agents，只在存在 cli 分组时用作过滤，避免把纯网页模型混进来。
+        # Global 响应有 cli 分组时优先取该分组。
         agents_list = data.get("agents") or []
         cli_ids: list[str] = []
         for ag in agents_list:
@@ -824,6 +996,38 @@ class UpstreamClient:
         self.efforts = new_efforts
 
         return out
+
+    async def _fetch_cn_models(self, account: Account) -> list[ModelInfo]:
+        base = self._chat_base(account)
+        headers = cn_model_headers(account)
+        req = self.http.build_request("GET", f"{base}/v3/config", headers=headers)
+        product: dict[str, Any] = {}
+        product_error: Exception | None = None
+        try:
+            data = await self._do_json(req)
+            if not isinstance(data, dict) or not data:
+                raise UpstreamError(ErrKind.client, msg="CN product config is empty or invalid")
+            product = data
+        except (UpstreamError, httpx.HTTPError) as err:
+            product_error = err
+
+        enterprise: list[Any] = []
+        if re.fullmatch(r"[A-Za-z0-9_-]+", account.enterprise_id):
+            url = f"{base}/console/enterprises/{account.enterprise_id}/config/models"
+            req = self.http.build_request("GET", url, headers=headers)
+            try:
+                data = await self._do_json(req)
+            except (UpstreamError, httpx.HTTPError):
+                logger.debug("CN enterprise model config unavailable; using product model config")
+            else:
+                if isinstance(data, list):
+                    enterprise = data
+
+        if product_error is not None and not enterprise:
+            raise product_error
+        models = _cn_catalog_models(product, enterprise)
+        self._cn_efforts[(account.uid, account.enterprise_id)] = {m.id: m.efforts for m in models if m.efforts}
+        return models
 
     # -----------------------------------------------------------------------
     # 计费与签到

@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -304,16 +305,19 @@ async def open_stream(
     _stream, region, bare, _client_model = peek_model(body)
     pool = state.pool
 
+    conversation_id = extract_key(body)
     sess_key = ""
     sticky_uid = pinned_uid
     if not sticky_uid and state.cfg.session_sticky.enabled:
-        sess_key = extract_key(body)
+        sess_key = conversation_id
         if sess_key:
             resolved = state.sticky.resolve(sess_key)
             sticky_uid = resolved or ""
 
     tried: set[str] = set()
     last_err: Exception | None = None
+    turn_id = uuid.uuid4().hex
+    conversation_id = conversation_id or uuid.uuid4().hex
 
     for _ in range(max_rotate):
         acct = await _select_account(state, tried, bare, sticky_uid, sess_key, region=region)
@@ -332,7 +336,7 @@ async def open_stream(
 
             try:
                 resp, status, raw = await state.upstream.chat_stream(
-                    acct, body, conversation_id=sess_key
+                    acct, body, conversation_id=sess_key if acct.is_global() else conversation_id, turn_id=turn_id
                 )
             except UpstreamError as e:
                 lease.release()
@@ -344,9 +348,13 @@ async def open_stream(
                 continue
 
             if status >= 400 or resp is None:
-                kind = classify(status, raw.decode("utf-8", errors="replace"))
-                last_err = UpstreamError(kind=kind, status=status, msg=raw.decode("utf-8", errors="replace"))
-                apply_error_policy(state, acct.uid, kind, raw.decode("utf-8", errors="replace"), bare)
+                resp_body = raw.decode("utf-8", errors="replace")
+                cn = not acct.is_global()
+                kind = classify(status, resp_body, cn_chat=cn)
+                if cn and kind == ErrKind.bad_params:
+                    raise ChatBadRequest(resp_body[:500] or "上游拒绝聊天参数")
+                last_err = UpstreamError(kind=kind, status=status, msg=resp_body)
+                apply_error_policy(state, acct.uid, kind, resp_body, bare)
                 lease.release()
                 if sticky_uid and acct.uid == sticky_uid:
                     if sess_key:
@@ -403,7 +411,7 @@ async def chat_non_stream(
             async for line in _iter_lines(state, stream):
                 yield line
 
-        resp = await aggregate(_lines(), echo_model=st.echo_model)
+        resp = await aggregate(_lines(), echo_model=st.echo_model, cn=not prepared.account.is_global())
         usage = resp.get("usage")
         if isinstance(usage, dict):
             st.usage = usage
@@ -455,14 +463,17 @@ class StreamSession:
     async def frames(self) -> AsyncIterator[str]:
         """产出规范化后的 SSE payload 字符串（不含 "data: " 前缀）。"""
         state = self.app_state
+        cn = not self.prepared.account.is_global()
         valid = 0
         try:
             async for line in _iter_lines(state, self.prepared.response):
                 trimmed = line.rstrip("\r\n")
-                if trimmed.startswith("data: [DONE]"):
+                if not cn and trimmed.startswith("data: [DONE]"):
                     break
-                if trimmed.startswith("data: "):
-                    payload = trimmed[len("data: ") :]
+                if trimmed.startswith("data:" if cn else "data: "):
+                    payload = trimmed[5:].strip() if cn else trimmed[6:]
+                    if cn and payload == "[DONE]":
+                        break
                     if self.stat.ttfb == 0.0:
                         self.stat.ttfb = time.time() - self.stat.start
                     try:
@@ -476,7 +487,7 @@ class StreamSession:
                             self.stat.usage = usage
                             self.stat.toks = parse_usage(usage)["completion_tokens"]
                         payload = json.dumps(
-                            normalize_frame(obj, echo_model=self.stat.echo_model),
+                            normalize_frame(obj, echo_model=self.stat.echo_model, cn=cn),
                             ensure_ascii=False,
                         )
                     valid += 1

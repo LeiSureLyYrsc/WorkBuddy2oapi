@@ -208,14 +208,16 @@ docker compose up -d --build
 # 健康检查（有可用账号 200，否则 503）
 curl -s http://localhost:7863/healthz
 
-# 模型列表
+# 模型列表（中国区与国际区以 cn: / global: 区分）
 curl -s http://localhost:7863/v1/models -H "Authorization: Bearer your-api-key"
 
 # 流式聊天
 curl -sN http://localhost:7863/v1/chat/completions \
   -H "Authorization: Bearer your-api-key" -H "Content-Type: application/json" \
-  -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"hi"}],"stream":true}'
+  -d '{"model":"cn:deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}],"stream":true}'
 ```
+
+中国区适配以 [CodeBuddy Code CLI 2.187.0](https://www.codebuddy.cn/docs/cli/release-notes/v2.187.0) 为基线。`/v1/models` 优先使用中国区账号的在线目录，无法获取时回退到最近一次成功结果或 CLI 随包目录。随包目录不代表账号对每个模型都有权限；实际可用性仍以上游为准。
 
 ---
 

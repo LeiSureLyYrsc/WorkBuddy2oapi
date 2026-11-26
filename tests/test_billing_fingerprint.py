@@ -66,14 +66,24 @@ def test_billing_headers_origin_follows_region() -> None:
 
 
 def test_chat_headers_keep_cli_fingerprint() -> None:
-    # 聊天接口走 CLI 2.184 指纹，且带 X-Product。
-    h = chat_headers(CN, conversation_id="conv-1")
+    h = chat_headers(CN, conversation_id="conv-1", turn_id="turn-1")
     assert h["User-Agent"] == CLIENT_UA
-    assert h["User-Agent"] == "CodeBuddy/2.184.0"
+    assert h["User-Agent"] == "CLI/2.187.0 CodeBuddy/2.187.0"
     assert h["X-Product"] == "SaaS"
     assert h["X-IDE-Type"] == "CLI"
+    assert h["X-IDE-Name"] == "CLI"
+    assert h["X-IDE-Version"] == "2.187.0"
+    assert h["X-Agent-Core"] == "agent-cli"
     assert h["X-Conversation-ID"] == "conv-1"
+    assert h["X-Conversation-Request-ID"] == "turn-1"
+    assert h["X-Conversation-Message-ID"] == h["X-Request-ID"] != "turn-1"
     assert "X-Refresh-Token" not in h
+
+    g = chat_headers(GLOBAL, conversation_id="conv-1", turn_id="turn-1")
+    assert g["User-Agent"] == "CodeBuddy/2.184.0"
+    assert g["X-IDE-Name"] == "CodeBuddy"
+    assert g["X-Conversation-Request-ID"] == g["X-Request-ID"] != "turn-1"
+    assert "X-Agent-Core" not in g
 
 
 # ---------------------------------------------------------------------------

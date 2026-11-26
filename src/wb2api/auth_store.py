@@ -16,7 +16,7 @@ import re
 import threading
 from pathlib import Path
 
-from wb2api.models import Account
+from wb2api.models import Account, normalize_token_expiry
 from wb2api.fsutil import atomic_write_text
 
 _UID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{6,128}$")
@@ -64,7 +64,7 @@ def parse(raw: bytes | str) -> Account:
         alias = str(acct_obj.get("alias") or data.get("alias") or "")
         access_token = str(auth_obj.get("accessToken") or "")
         refresh_token = str(auth_obj.get("refreshToken") or "")
-        expires_at = int(auth_obj.get("expiresAt") or 0)
+        expires_at = normalize_token_expiry(auth_obj.get("expiresAt"))
         domain = str(auth_obj.get("domain") or "")
     else:
         uid = str(data.get("uid") or "")
@@ -73,7 +73,7 @@ def parse(raw: bytes | str) -> Account:
         alias = str(data.get("alias") or "")
         access_token = str(data.get("accessToken") or "")
         refresh_token = str(data.get("refreshToken") or "")
-        expires_at = int(data.get("expiresAt") or 0)
+        expires_at = normalize_token_expiry(data.get("expiresAt"))
         domain = str(data.get("domain") or "")
 
     if not access_token.strip():
